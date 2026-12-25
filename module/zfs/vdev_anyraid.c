@@ -910,6 +910,9 @@ anyraid_apply_relocate(vdev_t *vd, uint32_t state, int32_t leaf,
 	ASSERT(list_is_empty(&var->var_done_list));
 	var->var_state = state;
 	var->var_vd = vd->vdev_id;
+	/* The start time is not kept on disk; count from this import. */
+	if (state != ARS_FINISHED && var->var_start_time == 0)
+		var->var_start_time = gethrestime_sec();
 	spa->spa_anyraid_relocate = var;
 	if (state == ARS_CONTRACTING)
 		spa_async_request(spa, SPA_ASYNC_CONTRACTION_DONE);

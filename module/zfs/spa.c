@@ -12491,7 +12491,11 @@ spa_activity_in_progress(spa_t *spa, zpool_wait_activity_t activity,
 	case ZPOOL_WAIT_ANYRAID_RELOCATE:
 	{
 		vdev_anyraid_relocate_t *var = spa->spa_anyraid_relocate;
-		*in_progress = (var != NULL && var->var_state == ARS_SCANNING);
+		/* Until the scrub and any removal of a leaf are done, too. */
+		*in_progress = (var != NULL &&
+		    (var->var_state == ARS_SCANNING ||
+		    var->var_state == ARS_SCRUBBING ||
+		    var->var_state == ARS_CONTRACTING));
 		break;
 	}
 	default:
