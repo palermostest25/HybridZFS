@@ -316,6 +316,10 @@ libzfs_error_description(libzfs_handle_t *hdl)
 	case EZFS_NO_USER_NS_SUPPORT:
 		return ("kernel was built without "
 		    "user namespace support (CONFIG_USER_NS)");
+	case EZFS_ANYRAID_RELOCATE_IN_PROGRESS:
+		return ("anyraid relocation in progress");
+	case EZFS_CONTRACT_BELOW_WIDTH:
+		return ("too few children would remain");
 	case EZFS_UNKNOWN:
 		return ("unknown error");
 	default:

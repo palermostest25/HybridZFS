@@ -3331,7 +3331,7 @@ metaslab_space_weight(metaslab_t *msp)
 	 * minimize allocation of tiles whenever possible.
 	 */
 	if ((!vd->vdev_nonrot && metaslab_lba_weighting_enabled) ||
-	    vd->vdev_ops == &vdev_anyraid_ops) {
+	    vdev_is_anyraid(vd)) {
 		weight = 2 * weight - (msp->ms_id * weight) / vd->vdev_ms_count;
 		ASSERT(weight >= space && weight <= 2 * space);
 	}
@@ -3362,7 +3362,7 @@ metaslab_apply_anyraid_weight(metaslab_t *msp, uint64_t weight)
 {
 	metaslab_group_t *mg = msp->ms_group;
 	vdev_t *vd = mg->mg_vd;
-	if (vd->vdev_ops == &vdev_anyraid_ops &&
+	if (vdev_is_anyraid(vd) &&
 	    WEIGHT_GET_INDEX(weight) > SPA_MAXBLOCKSHIFT) {
 		uint64_t id = msp->ms_id;
 		uint64_t count = vd->vdev_ms_count;
@@ -3551,7 +3551,7 @@ metaslab_should_allocate(metaslab_t *msp, uint64_t asize, boolean_t try_hard,
 	 * case, if we're using an anyraid vdev, we can't use a tile that isn't
 	 * mapped yet.
 	 */
-	if (mapped && msp->ms_group->mg_vd->vdev_ops == &vdev_anyraid_ops &&
+	if (mapped && vdev_is_anyraid(msp->ms_group->mg_vd) &&
 	    !vdev_anyraid_mapped(msp->ms_group->mg_vd, msp->ms_start, txg))
 		return (B_FALSE);
 
@@ -6434,16 +6434,17 @@ metaslab_group_disable_wait(metaslab_group_t *mg)
 }
 
 static void
-metaslab_group_disabled_increment(metaslab_group_t *mg)
+metaslab_group_disabled_increment(metaslab_group_t *mg, boolean_t wait)
 {
 	ASSERT(MUTEX_HELD(&mg->mg_ms_disabled_lock));
 	ASSERT(mg->mg_disabled_updating);
 
-	while (mg->mg_ms_disabled >= max_disabled_ms) {
+	while (wait && mg->mg_ms_disabled >= max_disabled_ms) {
 		cv_wait(&mg->mg_ms_disabled_cv, &mg->mg_ms_disabled_lock);
 	}
 	mg->mg_ms_disabled++;
-	ASSERT3U(mg->mg_ms_disabled, <=, max_disabled_ms);
+	if (wait)
+		ASSERT3U(mg->mg_ms_disabled, <=, max_disabled_ms);
 }
 
 /*
@@ -6452,8 +6453,8 @@ metaslab_group_disabled_increment(metaslab_group_t *mg)
  * metaslab group and limit them to prevent allocation failures from
  * occurring because all metaslabs are disabled.
  */
-void
-metaslab_disable(metaslab_t *msp)
+static void
+metaslab_disable_impl(metaslab_t *msp, boolean_t wait)
 {
 	ASSERT(!MUTEX_HELD(&msp->ms_lock));
 	metaslab_group_t *mg = msp->ms_group;
@@ -6472,7 +6473,7 @@ metaslab_disable(metaslab_t *msp)
 	metaslab_group_disable_wait(mg);
 	mg->mg_disabled_updating = B_TRUE;
 	if (msp->ms_disabled == 0) {
-		metaslab_group_disabled_increment(mg);
+		metaslab_group_disabled_increment(mg, wait);
 	}
 	mutex_enter(&msp->ms_lock);
 	msp->ms_disabled++;
@@ -6481,6 +6482,18 @@ metaslab_disable(metaslab_t *msp)
 	mg->mg_disabled_updating = B_FALSE;
 	cv_broadcast(&mg->mg_ms_disabled_cv);
 	mutex_exit(&mg->mg_ms_disabled_lock);
+}
+
+void
+metaslab_disable(metaslab_t *msp)
+{
+	metaslab_disable_impl(msp, B_TRUE);
+}
+
+void
+metaslab_disable_nowait(metaslab_t *msp)
+{
+	metaslab_disable_impl(msp, B_FALSE);
 }
 
 void

@@ -345,6 +345,48 @@ With device removal, it can be returned to the
 .Sy enabled
 state if all the dedicated allocation class vdevs are removed.
 .
+.feature com.klarasystems anyraid no
+This feature enables the
+.Sy anymirror
+vdev type, which stores fixed-size tiles on children of different sizes; see
+.Xr zpoolconcepts 7 .
+.Pp
+This feature becomes
+.Sy active
+when creating a pool which uses an anyraid vdev, or when adding one to an
+existing pool.
+An anyraid vdev cannot be removed, so the feature stays active.
+.
+.feature org.hybridzfs anyraid_raidz no anyraid
+This feature enables the
+.Sy anyraidz
+vdev type, an anyraid vdev with raidz parity.
+It is specific to the HybridZFS fork and its GUID is a placeholder.
+.Pp
+This feature becomes
+.Sy active
+when creating a pool which uses an
+.Sy anyraidz
+vdev, or when adding one to an existing pool.
+It never becomes inactive again.
+.
+.feature org.hybridzfs anyraid_relocate no anyraid
+This feature enables
+.Nm zpool Cm rebalance
+and
+.Nm zpool Cm contract
+on anyraid vdevs.
+It is specific to the HybridZFS fork and its GUID is a placeholder.
+.Pp
+This feature is
+.Sy active
+while a rebalance or contraction is in progress, including the scrub that
+follows it, and returns to being
+.Sy enabled
+when it completes.
+Software that does not support it cannot import the pool in the meantime,
+since it could allocate tiles that the relocation has reserved.
+.
 .feature com.delphix async_destroy yes
 Destroying a file system requires traversing all of its data in order to
 return its used space to the pool.

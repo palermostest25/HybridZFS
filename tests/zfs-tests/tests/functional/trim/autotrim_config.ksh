@@ -74,7 +74,7 @@ typeset VDEV_MAX_MB
 typeset VDEV_MIN_MB
 typeset TXGS=64
 
-for type in "" "mirror" "anymirror0" "anymirror1" "anymirror2" "anymirror3" "raidz2" "draid"; do
+for type in "" "mirror" "anymirror0" "anymirror1" "anymirror2" "anymirror3" "anyraidz1:2" "raidz2" "draid"; do
 
 	VDEV_MAX_MB=$(( floor(4 * MINVDEVSIZE * 0.75 / 1024 / 1024) ))
 	VDEV_MIN_MB=$(( floor(4 * MINVDEVSIZE * 0.40 / 1024 / 1024) ))
@@ -83,7 +83,7 @@ for type in "" "mirror" "anymirror0" "anymirror1" "anymirror2" "anymirror3" "rai
 		VDEVS="$TRIM_VDEV1"
 	elif [[ "$type" = "mirror" ]]; then
 		VDEVS="$TRIM_VDEV1 $TRIM_VDEV2"
-	elif [[ "$type" =~ "anymirror" ]]; then
+	elif [[ "$type" =~ "any" ]]; then
 		VDEVS="$TRIM_VDEV1 $TRIM_VDEV2 $TRIM_VDEV3 $TRIM_VDEV4"
 
 		# The tile map leaves room for 11 tiles (704 MiB) on each

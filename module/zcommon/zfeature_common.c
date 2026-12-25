@@ -816,6 +816,28 @@ zpool_feature_init(void)
 	    "com.klarasystems:anyraid", "anyraid", "Support for anyraid VDEV",
 	    ZFEATURE_FLAG_MOS, ZFEATURE_TYPE_BOOLEAN, NULL, sfeatures);
 
+	{
+		static const spa_feature_t anyraid_deps[] = {
+			SPA_FEATURE_ANYRAID,
+			SPA_FEATURE_NONE
+		};
+		/*
+		 * These two are specific to this fork; upstream OpenZFS
+		 * does not have them yet.  Their guids are placeholders
+		 * that must change if the work is merged upstream.
+		 */
+		zfeature_register(SPA_FEATURE_ANYRAID_RAIDZ,
+		    "org.hybridzfs:anyraid_raidz", "anyraid_raidz",
+		    "Support for anyraidz (raidz parity) anyraid vdevs.",
+		    ZFEATURE_FLAG_MOS, ZFEATURE_TYPE_BOOLEAN, anyraid_deps,
+		    sfeatures);
+		zfeature_register(SPA_FEATURE_ANYRAID_RELOCATE,
+		    "org.hybridzfs:anyraid_relocate", "anyraid_relocate",
+		    "Support for anyraid rebalance and contraction.",
+		    ZFEATURE_FLAG_MOS, ZFEATURE_TYPE_BOOLEAN, anyraid_deps,
+		    sfeatures);
+	}
+
 	zfs_mod_list_supported_free(sfeatures);
 }
 

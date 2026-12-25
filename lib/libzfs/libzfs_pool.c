@@ -37,6 +37,7 @@
 #include <sys/systeminfo.h>
 #include <sys/zfs_ioctl.h>
 #include <sys/zfs_sysfs.h>
+#include <sys/vdev_anyraid.h>
 #include <sys/vdev_disk.h>
 #include <sys/types.h>
 #include <dlfcn.h>
@@ -3468,8 +3469,10 @@ zpool_vdev_is_interior(const char *name)
 	    VDEV_TYPE_REPLACING, strlen(VDEV_TYPE_REPLACING)) == 0 ||
 	    strncmp(name, VDEV_TYPE_ROOT, strlen(VDEV_TYPE_ROOT)) == 0 ||
 	    strncmp(name, VDEV_TYPE_MIRROR, strlen(VDEV_TYPE_MIRROR)) == 0 ||
-	    strncmp(name, VDEV_TYPE_ANYMIRROR, strlen(VDEV_TYPE_ANYMIRROR)) ==
-	    0)
+	    strncmp(name,
+	    VDEV_TYPE_ANYMIRROR, strlen(VDEV_TYPE_ANYMIRROR)) == 0 ||
+	    strncmp(name,
+	    VDEV_TYPE_ANYRAIDZ, strlen(VDEV_TYPE_ANYRAIDZ)) == 0)
 		return (B_TRUE);
 
 	if (strncmp(name, VDEV_TYPE_DRAID, strlen(VDEV_TYPE_DRAID)) == 0 &&
@@ -4932,10 +4935,22 @@ zpool_vdev_name(libzfs_handle_t *hdl, zpool_handle_t *zhp, nvlist_t *nv,
 		 * parity level.
 		 */
 		if (strcmp(path, VDEV_TYPE_RAIDZ) == 0 ||
-		    strcmp(path, VDEV_TYPE_ANYMIRROR) == 0) {
+		    strcmp(path, VDEV_TYPE_ANYMIRROR) == 0 ||
+		    strcmp(path, VDEV_TYPE_ANYRAIDZ) == 0) {
 			value = fnvlist_lookup_uint64(nv, ZPOOL_CONFIG_NPARITY);
-			(void) snprintf(buf, sizeof (buf), "%s%llu", path,
-			    (u_longlong_t)value);
+			uint8_t type;
+			if (nvlist_lookup_uint8(nv,
+			    ZPOOL_CONFIG_ANYRAID_PARITY_TYPE, &type) == 0 &&
+			    type == VAP_RAIDZ) {
+				uint8_t ndata = fnvlist_lookup_uint8(nv,
+				    ZPOOL_CONFIG_ANYRAID_NDATA);
+				(void) snprintf(buf, sizeof (buf),
+				    "%s%llu:%u", path,
+				    (u_longlong_t)value, ndata);
+			} else {
+				(void) snprintf(buf, sizeof (buf), "%s%llu",
+				    path, (u_longlong_t)value);
+			}
 			path = buf;
 		}
 
@@ -6437,4 +6452,143 @@ zpool_ddt_prune(zpool_handle_t *zhp, zpool_ddt_prune_unit_t unit,
 	}
 
 	return (0);
+}
+
+static boolean_t
+is_anyraid_name(const char *name)
+{
+	return (strncmp(name, VDEV_TYPE_ANYMIRROR,
+	    strlen(VDEV_TYPE_ANYMIRROR)) == 0 ||
+	    strncmp(name, VDEV_TYPE_ANYRAIDZ,
+	    strlen(VDEV_TYPE_ANYRAIDZ)) == 0);
+}
+
+/*
+ * Start rebalancing the given anyraid vdevs, or every anyraid vdev of the
+ * pool when count is 0.
+ */
+int
+zpool_rebalance(zpool_handle_t *zhp, char **vdev_names, int count)
+{
+	libzfs_handle_t *hdl = zhp->zpool_hdl;
+	uint64_t *guids = NULL;
+	char errbuf[ERRBUFLEN];
+	int ret = 0;
+
+	(void) snprintf(errbuf, sizeof (errbuf),
+	    "cannot rebalance vdev(s) on '%s'", zhp->zpool_name);
+	if (count != 0)
+		guids = zfs_alloc(hdl, sizeof (*guids) * count);
+	for (int i = 0; i < count; i++) {
+		if (!is_anyraid_name(vdev_names[i])) {
+			zfs_error_aux(hdl, "%s is not an anyraid vdev",
+			    vdev_names[i]);
+			free(guids);
+			return (zfs_error(hdl, EZFS_BADDEV, errbuf));
+		}
+		if ((ret = zpool_vdev_guid(zhp, vdev_names[i],
+		    &guids[i])) != 0) {
+			free(guids);
+			return (ret);
+		}
+	}
+
+	ret = lzc_pool_rebalance(zpool_get_name(zhp), guids, count);
+	free(guids);
+	switch (ret) {
+	case 0:
+		return (0);
+	case ENOENT:
+		zfs_error_aux(hdl, "no anyraid vdevs found");
+		return (zfs_error(hdl, EZFS_NOENT, errbuf));
+	case EINVAL:
+		zfs_error_aux(hdl, "non-anyraid device specified");
+		return (zfs_error(hdl, EZFS_BADDEV, errbuf));
+	case EALREADY:
+	case EEXIST:
+		zfs_error_aux(hdl, "another anyraid relocate operation is "
+		    "already in progress");
+		return (zfs_error(hdl, EZFS_ANYRAID_RELOCATE_IN_PROGRESS,
+		    errbuf));
+	case ZFS_ERR_DISCARDING_CHECKPOINT:
+	case ZFS_ERR_CHECKPOINT_EXISTS:
+		zfs_error_aux(hdl, "cannot rebalance while a checkpoint "
+		    "exists");
+		return (zfs_error(hdl, EZFS_CHECKPOINT_EXISTS, errbuf));
+	default:
+		return (zpool_standard_error(hdl, ret, errbuf));
+	}
+}
+
+/*
+ * Move every tile off leaf_vdev_name and remove it from its anyraid vdev.
+ */
+int
+zpool_contract(zpool_handle_t *zhp, const char *anyraid_vdev_name,
+    const char *leaf_vdev_name)
+{
+	libzfs_handle_t *hdl = zhp->zpool_hdl;
+	uint64_t avd_guid, lvd_guid;
+	char errbuf[ERRBUFLEN];
+	int ret;
+
+	(void) snprintf(errbuf, sizeof (errbuf),
+	    "cannot remove %s from %s on '%s'", leaf_vdev_name,
+	    anyraid_vdev_name, zhp->zpool_name);
+	if (!is_anyraid_name(anyraid_vdev_name)) {
+		zfs_error_aux(hdl, "%s is not an anyraid vdev",
+		    anyraid_vdev_name);
+		return (zfs_error(hdl, EZFS_BADDEV, errbuf));
+	}
+	if ((ret = zpool_vdev_guid(zhp, anyraid_vdev_name, &avd_guid)) != 0)
+		return (ret);
+	if ((ret = zpool_vdev_guid(zhp, leaf_vdev_name, &lvd_guid)) != 0)
+		return (ret);
+
+	ret = lzc_pool_contract(zpool_get_name(zhp), avd_guid, lvd_guid);
+	switch (ret) {
+	case 0:
+		return (0);
+	case ENOENT:
+		zfs_error_aux(hdl, "no anyraid vdev found");
+		return (zfs_error(hdl, EZFS_NOENT, errbuf));
+	case EINVAL:
+		zfs_error_aux(hdl, "%s is not a direct child of an anyraid "
+		    "vdev", leaf_vdev_name);
+		return (zfs_error(hdl, EZFS_BADDEV, errbuf));
+	case ENXIO:
+		zfs_error_aux(hdl, "%s is not a child of %s",
+		    leaf_vdev_name, anyraid_vdev_name);
+		return (zfs_error(hdl, EZFS_INVALCONFIG, errbuf));
+	case ENOSPC:
+		zfs_error_aux(hdl, "insufficient free tiles to remove %s "
+		    "from %s", leaf_vdev_name, anyraid_vdev_name);
+		return (zfs_error(hdl, EZFS_NOSPC, errbuf));
+	case EXFULL:
+		zfs_error_aux(hdl, "could not find a valid relocation target "
+		    "for every tile of %s", leaf_vdev_name);
+		return (zfs_error(hdl, EZFS_NOSPC, errbuf));
+	case EDOM:
+		zfs_error_aux(hdl, "the remaining children cannot hold the "
+		    "highest allocated tile of %s", anyraid_vdev_name);
+		return (zfs_error(hdl, EZFS_NOSPC, errbuf));
+	case ZFS_ERR_DISCARDING_CHECKPOINT:
+	case ZFS_ERR_CHECKPOINT_EXISTS:
+	case EBUSY:
+		zfs_error_aux(hdl, "cannot perform contraction while a "
+		    "checkpoint exists");
+		return (zfs_error(hdl, EZFS_CHECKPOINT_EXISTS, errbuf));
+	case EALREADY:
+	case EEXIST:
+		zfs_error_aux(hdl, "another anyraid relocate operation is "
+		    "already in progress");
+		return (zfs_error(hdl, EZFS_ANYRAID_RELOCATE_IN_PROGRESS,
+		    errbuf));
+	case ENODEV:
+		zfs_error_aux(hdl, "%s would have fewer children than one "
+		    "logical tile spans", anyraid_vdev_name);
+		return (zfs_error(hdl, EZFS_CONTRACT_BELOW_WIDTH, errbuf));
+	default:
+		return (zpool_standard_error(hdl, ret, errbuf));
+	}
 }

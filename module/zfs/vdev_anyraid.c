@@ -97,11 +97,16 @@
  */
 
 #include <sys/zfs_context.h>
+#include <sys/metaslab_impl.h>
 #include <sys/spa.h>
 #include <sys/spa_impl.h>
 #include <sys/vdev_impl.h>
 #include <sys/vdev_anyraid.h>
+#include <sys/vdev_anyraid_impl.h>
 #include <sys/vdev_mirror.h>
+#include <sys/vdev_raidz.h>
+#include <sys/vdev_raidz_impl.h>
+#include <sys/dsl_scan.h>
 
 /*
  * The smallest allowable tile size. Shrinking this is mostly useful for
@@ -116,6 +121,144 @@ uint64_t vdev_anyraid_min_tile_size = (16ULL << 30);
  */
 int vdev_anyraid_disk_shift = 6;
 
+/*
+ * Maximum amount of copy io's outstanding at once.
+ */
+#ifdef _ILP32
+static unsigned long anyraid_relocate_max_move_bytes = SPA_MAXBLOCKSIZE;
+#else
+static unsigned long anyraid_relocate_max_move_bytes = SPA_MAXBLOCKSIZE;
+#endif
+
+/*
+ * Automatically start a pool scrub when a RAIDZ expansion completes in
+ * order to verify the checksums of all blocks which have been copied
+ * during the expansion.  Automatic scrubbing is enabled by default and
+ * is strongly recommended.
+ */
+static int zfs_scrub_after_relocate = 1;
+
+/*
+ * For testing only: pause the anyraid relocate operations after reflowing this
+ * amount (accessed by ZTS and ztest).
+ */
+#ifdef	_KERNEL
+static
+#endif	/* _KERNEL */
+unsigned long anyraid_relocate_max_bytes_pause = 0;
+
+static int tasklist_read(vdev_t *vd);
+static void anyraid_scrub_done(spa_t *spa, dmu_tx_t *tx, void *arg);
+
+struct anyraid_done_arg {
+	vdev_t *vd;
+};
+
+static int
+af_compar(const void *p1, const void *p2)
+{
+	const anyraid_free_node_t *af1 = p1, *af2 = p2;
+
+	return (TREE_CMP(af1->afn_tile, af2->afn_tile));
+}
+
+void
+anyraid_freelist_create(anyraid_freelist_t *af, uint32_t off)
+{
+	avl_create(&af->af_list, af_compar,
+	    sizeof (anyraid_free_node_t),
+	    offsetof(anyraid_free_node_t, afn_node));
+	af->af_next_off = off;
+}
+
+void
+anyraid_freelist_destroy(anyraid_freelist_t *af)
+{
+	void *cookie = NULL;
+	anyraid_free_node_t *node;
+	while ((node = avl_destroy_nodes(&af->af_list, &cookie)) != NULL)
+		kmem_free(node, sizeof (*node));
+	avl_destroy(&af->af_list);
+}
+
+void
+anyraid_freelist_add(anyraid_freelist_t *af, uint16_t off)
+{
+	avl_tree_t *t = &af->af_list;
+	ASSERT3U(off, <, af->af_next_off);
+	ASSERT(!anyraid_freelist_isfree(af, off));
+	if (off != af->af_next_off - 1) {
+		anyraid_free_node_t *new = kmem_alloc(sizeof (*new), KM_SLEEP);
+		new->afn_tile = off;
+		avl_add(t, new);
+		return;
+	}
+	af->af_next_off--;
+	for (anyraid_free_node_t *tail = avl_last(t);
+	    tail != NULL && tail->afn_tile == af->af_next_off - 1;
+	    tail = avl_last(t)) {
+		af->af_next_off--;
+		avl_remove(t, tail);
+		kmem_free(tail, sizeof (*tail));
+	}
+}
+
+void
+anyraid_freelist_remove(anyraid_freelist_t *af, uint16_t off)
+{
+	avl_tree_t *t = &af->af_list;
+	anyraid_free_node_t search;
+	search.afn_tile = off;
+	avl_index_t where;
+	anyraid_free_node_t *node = avl_find(t, &search, &where);
+	if (node) {
+		avl_remove(t, node);
+		kmem_free(node, sizeof (*node));
+		return;
+	}
+	ASSERT3U(off, >=, af->af_next_off);
+	while (off > af->af_next_off) {
+		node = kmem_alloc(sizeof (*node), KM_SLEEP);
+		node->afn_tile = af->af_next_off++;
+		avl_add(t, node);
+	}
+	af->af_next_off++;
+	return;
+
+}
+
+uint16_t
+anyraid_freelist_pop(anyraid_freelist_t *af)
+{
+	avl_tree_t *t = &af->af_list;
+	if (avl_numnodes(t) == 0) {
+		return (af->af_next_off++);
+	}
+
+	anyraid_free_node_t *head = avl_first(t);
+	avl_remove(t, head);
+	uint16_t ret = head->afn_tile;
+	kmem_free(head, sizeof (*head));
+	return (ret);
+}
+
+uint32_t
+anyraid_freelist_alloc(const anyraid_freelist_t *af)
+{
+	return (af->af_next_off - avl_numnodes(&af->af_list));
+}
+
+boolean_t
+anyraid_freelist_isfree(const anyraid_freelist_t *af, uint32_t off)
+{
+	if (off >= af->af_next_off)
+		return (B_TRUE);
+	anyraid_free_node_t search;
+	search.afn_tile = off;
+	avl_index_t where;
+	anyraid_free_node_t *node = avl_find(&af->af_list, &search, &where);
+	return (node != NULL);
+}
 static inline uint64_t
 vdev_anyraid_header_offset(vdev_t *vd, int id)
 {
@@ -140,12 +283,27 @@ anyraid_child_compare(const void *p1, const void *p2)
 {
 	const vdev_anyraid_node_t *van1 = p1, *van2 = p2;
 
-	int cmp = TREE_CMP(van2->van_capacity - van2->van_next_offset,
-	    van1->van_capacity - van1->van_next_offset);
+	int cmp = TREE_CMP(
+	    (int64_t)van2->van_capacity -
+	    anyraid_freelist_alloc(&van2->van_freelist),
+	    (int64_t)van1->van_capacity -
+	    anyraid_freelist_alloc(&van1->van_freelist));
 	if (cmp != 0)
 		return (cmp);
 
 	return (TREE_CMP(van1->van_id, van2->van_id));
+}
+
+/*
+ * Tiles a child can still take.  A leaf being contracted takes none.
+ */
+static inline int64_t
+anyraid_child_free(const vdev_anyraid_t *va, const vdev_anyraid_node_t *van)
+{
+	if (van->van_id == va->vd_contracting_leaf)
+		return (0);
+	return ((int64_t)van->van_capacity -
+	    anyraid_freelist_alloc(&van->van_freelist));
 }
 
 /*
@@ -168,54 +326,112 @@ vdev_anyraid_init(spa_t *spa, nvlist_t *nv, void **tsd)
 
 	uint8_t parity_u8 = VAP_TYPES;
 	if (nvlist_lookup_uint8(nv, ZPOOL_CONFIG_ANYRAID_PARITY_TYPE,
-	    (uint8_t *)&parity_u8) != 0)
+	    &parity_u8) != 0 || parity_u8 >= VAP_TYPES)
 		return (SET_ERROR(EINVAL));
 	vdev_anyraid_parity_type_t parity_type = parity_u8;
-	if (parity_type != VAP_MIRROR)
-		return (SET_ERROR(ENOTSUP));
-	if (children < nparity + 1)
+	const char *type;
+	if (nvlist_lookup_string(nv, ZPOOL_CONFIG_TYPE, &type) != 0 ||
+	    strcmp(type, parity_type == VAP_RAIDZ ? VDEV_TYPE_ANYRAIDZ :
+	    VDEV_TYPE_ANYMIRROR) != 0)
 		return (SET_ERROR(EINVAL));
 
-	vdev_anyraid_t *var = kmem_zalloc(sizeof (*var), KM_SLEEP);
-	var->vd_parity_type = parity_type;
-	var->vd_nparity = nparity;
-	rw_init(&var->vd_lock, NULL, RW_DEFAULT, NULL);
-	avl_create(&var->vd_tile_map, anyraid_tile_compare,
+	/*
+	 * Mirror parity: each logical tile is one tile wide and stored on
+	 * nparity + 1 children.  Raidz parity: each logical tile is ndata +
+	 * nparity tiles wide, one column per child.  Pools written before
+	 * raidz parity existed have no ndata; their mirrors have ndata 1.
+	 */
+	uint8_t ndata = 1;
+	if (nvlist_lookup_uint8(nv, ZPOOL_CONFIG_ANYRAID_NDATA,
+	    &ndata) != 0 && parity_type == VAP_RAIDZ)
+		return (SET_ERROR(EINVAL));
+	if (parity_type == VAP_MIRROR &&
+	    (ndata != 1 || nparity > VDEV_ANYRAID_MAX_DISKS - 1))
+		return (SET_ERROR(EINVAL));
+	if (parity_type == VAP_RAIDZ && (nparity < 1 ||
+	    nparity > VDEV_RAIDZ_MAXPARITY || ndata < 1))
+		return (SET_ERROR(EINVAL));
+
+	if (ndata + nparity > children) {
+		zfs_dbgmsg("width too high when creating anyraid vdev");
+		return (SET_ERROR(EINVAL));
+	}
+
+	vdev_anyraid_t *va = kmem_zalloc(sizeof (*va), KM_SLEEP);
+	va->vd_parity_type = parity_type;
+	va->vd_ndata = ndata;
+	va->vd_nparity = nparity;
+	va->vd_contracting_leaf = -1;
+	va->vd_checkpoint_tile = INT64_MAX;
+	switch (parity_type) {
+		case VAP_MIRROR:
+			va->vd_width = ndata;
+			break;
+		case VAP_RAIDZ:
+			va->vd_width = ndata + nparity;
+			break;
+		default:
+			PANIC("Invalid parity type %d", parity_type);
+	}
+	rw_init(&va->vd_lock, NULL, RW_DEFAULT, NULL);
+	avl_create(&va->vd_tile_map, anyraid_tile_compare,
 	    sizeof (anyraid_tile_t), offsetof(anyraid_tile_t, at_node));
-	avl_create(&var->vd_children_tree, anyraid_child_compare,
+	avl_create(&va->vd_children_tree, anyraid_child_compare,
 	    sizeof (vdev_anyraid_node_t),
 	    offsetof(vdev_anyraid_node_t, van_node));
+	zfs_rangelock_init(&va->vd_rangelock, NULL, NULL);
+	vdev_anyraid_relocate_t *var = &va->vd_relocate;
+	var->var_offset = var->var_failed_offset = UINT64_MAX;
+	list_create(&var->var_list,
+	    sizeof (vdev_anyraid_relocate_task_t),
+	    offsetof(vdev_anyraid_relocate_task_t, vart_node));
+	list_create(&var->var_done_list,
+	    sizeof (vdev_anyraid_relocate_task_t),
+	    offsetof(vdev_anyraid_relocate_task_t, vart_node));
+	mutex_init(&var->var_lock, NULL, MUTEX_DEFAULT, NULL);
+	cv_init(&var->var_cv, NULL, CV_DEFAULT, NULL);
 
-	var->vd_children = kmem_zalloc(sizeof (*var->vd_children) * children,
+	va->vd_children = kmem_zalloc(sizeof (*va->vd_children) * children,
 	    KM_SLEEP);
 	for (int c = 0; c < children; c++) {
 		vdev_anyraid_node_t *van = kmem_zalloc(sizeof (*van), KM_SLEEP);
 		van->van_id = c;
-		avl_add(&var->vd_children_tree, van);
-		var->vd_children[c] = van;
+		anyraid_freelist_create(&van->van_freelist, 0);
+		avl_add(&va->vd_children_tree, van);
+		va->vd_children[c] = van;
 	}
 
-	*tsd = var;
+	*tsd = va;
 	return (0);
 }
 
 static void
 vdev_anyraid_fini(vdev_t *vd)
 {
-	vdev_anyraid_t *var = vd->vdev_tsd;
-	avl_destroy(&var->vd_tile_map);
+	vdev_anyraid_t *va = vd->vdev_tsd;
+
+	if (vd->vdev_spa->spa_anyraid_relocate == &va->vd_relocate)
+		vd->vdev_spa->spa_anyraid_relocate = NULL;
+	avl_destroy(&va->vd_tile_map);
 
 	vdev_anyraid_node_t *node;
 	void *cookie = NULL;
-	while ((node = avl_destroy_nodes(&var->vd_children_tree, &cookie))) {
+	while ((node = avl_destroy_nodes(&va->vd_children_tree, &cookie))) {
+		anyraid_freelist_destroy(&node->van_freelist);
 		kmem_free(node, sizeof (*node));
 	}
-	avl_destroy(&var->vd_children_tree);
+	avl_destroy(&va->vd_children_tree);
+	zfs_rangelock_fini(&va->vd_rangelock);
+	vdev_anyraid_relocate_t *var = &va->vd_relocate;
+	mutex_destroy(&var->var_lock);
+	cv_destroy(&var->var_cv);
+	list_destroy(&var->var_list);
+	list_destroy(&var->var_done_list);
 
-	rw_destroy(&var->vd_lock);
-	kmem_free(var->vd_children,
-	    sizeof (*var->vd_children) * vd->vdev_children);
-	kmem_free(var, sizeof (*var));
+	rw_destroy(&va->vd_lock);
+	kmem_free(va->vd_children,
+	    sizeof (*va->vd_children) * vd->vdev_children);
+	kmem_free(va, sizeof (*va));
 }
 
 /*
@@ -224,12 +440,16 @@ vdev_anyraid_fini(vdev_t *vd)
 static void
 vdev_anyraid_config_generate(vdev_t *vd, nvlist_t *nv)
 {
-	ASSERT3P(vd->vdev_ops, ==, &vdev_anyraid_ops);
-	vdev_anyraid_t *var = vd->vdev_tsd;
+	ASSERT(vdev_is_anyraid(vd));
+	vdev_anyraid_t *va = vd->vdev_tsd;
 
-	fnvlist_add_uint64(nv, ZPOOL_CONFIG_NPARITY, var->vd_nparity);
+	fnvlist_add_uint64(nv, ZPOOL_CONFIG_NPARITY, va->vd_nparity);
 	fnvlist_add_uint8(nv, ZPOOL_CONFIG_ANYRAID_PARITY_TYPE,
-	    (uint8_t)var->vd_parity_type);
+	    (uint8_t)va->vd_parity_type);
+	if (va->vd_parity_type == VAP_RAIDZ) {
+		fnvlist_add_uint8(nv, ZPOOL_CONFIG_ANYRAID_NDATA,
+		    (uint8_t)va->vd_ndata);
+	}
 }
 
 /*
@@ -237,22 +457,40 @@ vdev_anyraid_config_generate(vdev_t *vd, nvlist_t *nv)
  */
 
 /*
- * Add an entry to the tile map for the provided tile.
+ * Add an entry to the tile map for the provided tile.  The map is read from
+ * disk: a physical tile used twice, or a logical tile with two columns on one
+ * child, would make two blocks share sectors or a failure cost two columns,
+ * so the map is rejected.
  */
-static void
-create_tile_entry(spa_t *spa, vdev_anyraid_t *var,
-    anyraid_map_loc_entry_t *amle, uint8_t *pat_cnt, anyraid_tile_t **out_at,
-    uint32_t *cur_tile)
+static int
+create_tile_entry(vdev_anyraid_t *va, anyraid_map_loc_entry_t *amle,
+    uint8_t *pat_cnt, anyraid_tile_t **out_at, uint32_t *cur_tile)
 {
 	uint8_t disk = amle_get_disk(amle);
 	uint16_t offset = amle_get_offset(amle);
 	anyraid_tile_t *at = *out_at;
+	vdev_anyraid_node_t *van = va->vd_children[disk];
+
+	if (!anyraid_freelist_isfree(&van->van_freelist, offset)) {
+		zfs_dbgmsg("Tile %u of disk %u is mapped twice", offset, disk);
+		return (SET_ERROR(EINVAL));
+	}
+	if (*pat_cnt != 0) {
+		for (anyraid_tile_node_t *prev = list_head(&at->at_list);
+		    prev != NULL; prev = list_next(&at->at_list, prev)) {
+			if (prev->atn_disk == disk) {
+				zfs_dbgmsg("Tile %u has two columns on disk "
+				    "%u", at->at_tile_id, disk);
+				return (SET_ERROR(EINVAL));
+			}
+		}
+	}
 
 	if (*pat_cnt == 0) {
 		at = kmem_alloc(sizeof (*at), KM_SLEEP);
 		at->at_tile_id = *cur_tile;
 		at->at_synced = 0;
-		avl_add(&var->vd_tile_map, at);
+		avl_add(&va->vd_tile_map, at);
 		list_create(&at->at_list,
 		    sizeof (anyraid_tile_node_t),
 		    offsetof(anyraid_tile_node_t, atn_node));
@@ -264,26 +502,37 @@ create_tile_entry(spa_t *spa, vdev_anyraid_t *var,
 	atn->atn_disk = disk;
 	atn->atn_tile_idx = offset;
 	list_insert_tail(&at->at_list, atn);
-	*pat_cnt = (*pat_cnt + 1) % (var->vd_nparity + 1);
+	*pat_cnt = (*pat_cnt + 1) % (va->vd_nparity + va->vd_ndata);
 
-	vdev_anyraid_node_t *van = var->vd_children[disk];
-	avl_remove(&var->vd_children_tree, van);
-	van->van_next_offset = MAX(van->van_next_offset, offset + 1);
-	avl_add(&var->vd_children_tree, van);
+	avl_remove(&va->vd_children_tree, van);
+	anyraid_freelist_remove(&van->van_freelist, offset);
+	avl_add(&va->vd_children_tree, van);
 	*out_at = at;
+	return (0);
 }
 
+/*
+ * Drop every mapped tile and mark every child's tiles free again.
+ */
 static void
-anyraid_free_tile_map(vdev_anyraid_t *var)
+anyraid_free_tile_map(vdev_t *vd)
 {
+	vdev_anyraid_t *va = vd->vdev_tsd;
 	anyraid_tile_t *tile = NULL;
 	void *cookie = NULL;
-	while ((tile = avl_destroy_nodes(&var->vd_tile_map, &cookie))) {
+	while ((tile = avl_destroy_nodes(&va->vd_tile_map, &cookie))) {
 		anyraid_tile_node_t *atn = NULL;
 		while ((atn = list_remove_head(&tile->at_list)))
 			kmem_free(atn, sizeof (*atn));
 		list_destroy(&tile->at_list);
 		kmem_free(tile, sizeof (*tile));
+	}
+	for (int c = 0; c < vd->vdev_children; c++) {
+		vdev_anyraid_node_t *van = va->vd_children[c];
+		avl_remove(&va->vd_children_tree, van);
+		anyraid_freelist_destroy(&van->van_freelist);
+		anyraid_freelist_create(&van->van_freelist, 0);
+		avl_add(&va->vd_children_tree, van);
 	}
 }
 
@@ -559,10 +808,131 @@ vdev_anyraid_header_compar(const void *a, const void *b)
 	return (cmp);
 }
 
+/*
+ * Parse the relocation state recorded in a map header.  The header comes
+ * from disk, so every field is looked up with its type checked and every
+ * index is bounded; nothing is changed until anyraid_apply_relocate().
+ */
+static int
+anyraid_parse_relocate(vdev_t *vd, nvlist_t *nvl, const uint16_t *caps,
+    uint32_t *statep, int32_t *leafp, boolean_t *have_taskp,
+    vdev_anyraid_relocate_task_t *task, uint64_t *offsetp, uint32_t *tasknum)
+{
+	vdev_anyraid_t *va = vd->vdev_tsd;
+	spa_t *spa = vd->vdev_spa;
+	uint32_t state = ARS_NONE;
+	uint32_t leaf;
+	nvlist_t *cur;
+	int error;
+
+	error = nvlist_lookup_uint32(nvl, VDEV_ANYRAID_HEADER_RELOC_STATE,
+	    &state);
+	if (error != 0 && error != ENOENT)
+		goto bad;
+	if (state != ARS_NONE && state != ARS_SCANNING &&
+	    state != ARS_SCRUBBING && state != ARS_CONTRACTING)
+		goto bad;
+	*statep = state;
+
+	error = nvlist_lookup_uint32(nvl,
+	    VDEV_ANYRAID_HEADER_CONTRACTING_LEAF, &leaf);
+	if (error == 0) {
+		if (leaf >= vd->vdev_children || state == ARS_NONE)
+			goto bad;
+		*leafp = leaf;
+	} else if (error != ENOENT) {
+		goto bad;
+	}
+
+	error = nvlist_lookup_nvlist(nvl, VDEV_ANYRAID_HEADER_CUR_TASK, &cur);
+	if (error == ENOENT) {
+		/* A relocation that is copying always records its task. */
+		if (state == ARS_SCANNING)
+			goto bad;
+		*have_taskp = B_FALSE;
+	} else if (error != 0 || state != ARS_SCANNING) {
+		goto bad;
+	} else {
+		uint8_t sdisk, ddisk;
+		uint16_t sidx, didx;
+		if (nvlist_lookup_uint32(cur, VART_TILE, &task->vart_tile) ||
+		    nvlist_lookup_uint8(cur, VART_SOURCE_DISK, &sdisk) ||
+		    nvlist_lookup_uint8(cur, VART_DEST_DISK, &ddisk) ||
+		    nvlist_lookup_uint16(cur, VART_SOURCE_OFF, &sidx) ||
+		    nvlist_lookup_uint16(cur, VART_DEST_OFF, &didx) ||
+		    nvlist_lookup_uint64(cur, VART_OFFSET, offsetp) ||
+		    nvlist_lookup_uint32(cur, VART_TASK, tasknum))
+			goto bad;
+		if (sdisk >= vd->vdev_children ||
+		    ddisk >= vd->vdev_children || sdisk == ddisk ||
+		    (ddisk != *leafp && didx > caps[ddisk]) ||
+		    (sdisk != *leafp && sidx > caps[sdisk]) ||
+		    task->vart_tile >= VDEV_ANYRAID_MAX_TILES)
+			goto bad;
+		task->vart_source_disk = sdisk;
+		task->vart_dest_disk = ddisk;
+		task->vart_source_idx = sidx;
+		task->vart_dest_idx = didx;
+		*have_taskp = B_TRUE;
+	}
+
+	if (state != ARS_NONE && spa->spa_anyraid_relocate != NULL &&
+	    spa->spa_anyraid_relocate != &va->vd_relocate) {
+		zfs_dbgmsg("anyraid vdev %llu: relocation recorded while "
+		    "another vdev is relocating", (u_longlong_t)vd->vdev_id);
+		return (SET_ERROR(EINVAL));
+	}
+	return (0);
+bad:
+	zfs_dbgmsg("anyraid vdev %llu: invalid relocation state in map "
+	    "header", (u_longlong_t)vd->vdev_id);
+	return (SET_ERROR(EINVAL));
+}
+
+static void
+anyraid_apply_relocate(vdev_t *vd, uint32_t state, int32_t leaf,
+    boolean_t have_task, const vdev_anyraid_relocate_task_t *task,
+    uint64_t offset, uint32_t tasknum, int32_t *child_capacities)
+{
+	vdev_anyraid_t *va = vd->vdev_tsd;
+	spa_t *spa = vd->vdev_spa;
+	vdev_anyraid_relocate_t *var = &va->vd_relocate;
+
+	va->vd_contracting_leaf = leaf;
+	if (leaf != -1)
+		child_capacities[leaf] = 0;
+	if (state == ARS_NONE)
+		return;
+
+	ASSERT(list_is_empty(&var->var_list));
+	ASSERT(list_is_empty(&var->var_done_list));
+	var->var_state = state;
+	var->var_vd = vd->vdev_id;
+	spa->spa_anyraid_relocate = var;
+	if (state == ARS_CONTRACTING)
+		spa_async_request(spa, SPA_ASYNC_CONTRACTION_DONE);
+	if (!have_task)
+		return;
+
+	var->var_failed_offset = UINT64_MAX;
+	var->var_failed_task = UINT64_MAX;
+	var->var_offset = var->var_synced_offset = offset;
+	var->var_task = var->var_synced_task = tasknum;
+	vdev_anyraid_relocate_task_t *vart = kmem_zalloc(sizeof (*vart),
+	    KM_SLEEP);
+	vart->vart_source_disk = task->vart_source_disk;
+	vart->vart_source_idx = task->vart_source_idx;
+	vart->vart_dest_disk = task->vart_dest_disk;
+	vart->vart_dest_idx = task->vart_dest_idx;
+	vart->vart_tile = task->vart_tile;
+	vart->vart_task = tasknum;
+	list_insert_head(&var->var_list, vart);
+}
+
 static int
 anyraid_open_existing(vdev_t *vd, int32_t **child_capacities)
 {
-	vdev_anyraid_t *var = vd->vdev_tsd;
+	vdev_anyraid_t *va = vd->vdev_tsd;
 	uint64_t ashift = vd->vdev_ashift;
 	spa_t *spa = vd->vdev_spa;
 	int flags = ZIO_FLAG_CONFIG_WRITER | ZIO_FLAG_CANFAIL |
@@ -611,29 +981,75 @@ loop:
 		    (u_longlong_t)min_txg);
 	}
 
-	var->vd_last_map = mapping;
 	nvlist_t *nvl = header->ah_nvl;
-	uint64_t tile_size = fnvlist_lookup_uint64(nvl,
-	    VDEV_ANYRAID_HEADER_TILE_SIZE);
-	uint32_t map_length = fnvlist_lookup_uint32(nvl,
-	    VDEV_ANYRAID_HEADER_LENGTH);
+	uint64_t tile_size;
+	uint32_t map_length;
 	uint_t count;
-	uint16_t *caps = fnvlist_lookup_uint16_array(nvl,
-	    VDEV_ANYRAID_HEADER_DISK_SIZES, &count);
-	ASSERT3U(count, ==, vd->vdev_children);
+	uint16_t *caps;
+	if (nvlist_lookup_uint64(nvl, VDEV_ANYRAID_HEADER_TILE_SIZE,
+	    &tile_size) != 0 || nvlist_lookup_uint32(nvl,
+	    VDEV_ANYRAID_HEADER_LENGTH, &map_length) != 0 ||
+	    nvlist_lookup_uint16_array(nvl, VDEV_ANYRAID_HEADER_DISK_SIZES,
+	    &caps, &count) != 0) {
+		zfs_dbgmsg("anyraid vdev %llu: header %d on child %llu is "
+		    "missing fields", (u_longlong_t)vd->vdev_id, mapping,
+		    (u_longlong_t)cvd->vdev_id);
+		lasterror = SET_ERROR(EINVAL);
+		header = AVL_NEXT(&t, header);
+		goto loop;
+	}
+	if (count != vd->vdev_children || tile_size == 0 ||
+	    !ISP2(tile_size) || tile_size < (1ULL << ashift) ||
+	    (va->vd_tile_size != 0 && va->vd_tile_size != tile_size)) {
+		zfs_dbgmsg("anyraid vdev %llu: header %d on child %llu has "
+		    "%u children (want %llu), tile size %llu",
+		    (u_longlong_t)vd->vdev_id, mapping,
+		    (u_longlong_t)cvd->vdev_id, count,
+		    (u_longlong_t)vd->vdev_children, (u_longlong_t)tile_size);
+		lasterror = SET_ERROR(EINVAL);
+		header = AVL_NEXT(&t, header);
+		goto loop;
+	}
 
+	/*
+	 * Relocation state.  It is parsed into locals and checked here, and
+	 * only applied once the map itself has been read successfully, so a
+	 * bad copy cannot leave half of its state behind.
+	 */
+	uint32_t rstate = ARS_NONE;
+	int32_t cleaf = -1;
+	vdev_anyraid_relocate_task_t rtask = { 0 };
+	uint64_t roffset = 0;
+	uint32_t rtasknum = 0;
+	boolean_t have_task = B_FALSE;
+	int rerr = anyraid_parse_relocate(vd, nvl, caps, &rstate, &cleaf,
+	    &have_task, &rtask, &roffset, &rtasknum);
+	if (rerr != 0) {
+		lasterror = rerr;
+		header = AVL_NEXT(&t, header);
+		goto loop;
+	}
+
+	va->vd_last_map = mapping;
 	*child_capacities = kmem_alloc(sizeof (**child_capacities) * count,
 	    KM_SLEEP);
 	for (int i = 0; i < count; i++)
 		(*child_capacities)[i] = caps[i] + 1;
 	if (vd->vdev_reopening) {
+		/*
+		 * The tile map and relocation state stay as they are in
+		 * memory; only the capacities are needed.
+		 */
+		if (va->vd_contracting_leaf != -1)
+			(*child_capacities)[va->vd_contracting_leaf] = 0;
 		lasterror = 0;
 		goto out;
 	}
 
-	var->vd_checkpoint_tile = INT64_MAX;
-	(void) nvlist_lookup_int64(nvl,
-	    VDEV_ANYRAID_HEADER_CHECKPOINT, &var->vd_checkpoint_tile);
+	int64_t ckpt_tile = INT64_MAX;
+	(void) nvlist_lookup_int64(nvl, VDEV_ANYRAID_HEADER_CHECKPOINT,
+	    &ckpt_tile);
+	va->vd_checkpoint_tile = ckpt_tile;
 
 	/*
 	 * When processing the mapping, we need to iterate across the separate
@@ -667,7 +1083,7 @@ loop:
 	anyraid_tile_t *at = NULL;
 	uint64_t abd_length = 1 << ashift;
 	for (uint32_t off = 0; off < map_length; off += size) {
-		if (checkpoint_rb && cur_tile > var->vd_checkpoint_tile &&
+		if (checkpoint_rb && cur_tile > va->vd_checkpoint_tile &&
 		    pat_cnt == 0)
 			break;
 		/* Bounding tile numbers also keeps skips from wrapping them. */
@@ -723,7 +1139,10 @@ loop:
 					break;
 				}
 				uint32_t offset = amle_get_offset(amle);
-				if (offset >= (*child_capacities)[disk]) {
+				uint32_t bound = disk == cleaf ?
+				    VDEV_ANYRAID_MAX_TPD :
+				    (*child_capacities)[disk];
+				if (offset >= bound) {
 					zfs_dbgmsg("Invalid offset %u of %d on "
 					    "disk %u", offset,
 					    (*child_capacities)[disk], disk);
@@ -731,8 +1150,10 @@ loop:
 					off = map_length;
 					break;
 				}
-				create_tile_entry(var, amle,
+				error = create_tile_entry(va, amle,
 				    &pat_cnt, &at, &cur_tile);
+				if (error != 0)
+					off = map_length;
 				break;
 			}
 			default:
@@ -748,26 +1169,24 @@ loop:
 	if (map_buf)
 		abd_return_buf(map_abds[map], map_buf, abd_length);
 
-	var->vd_tile_size = tile_size;
+	va->vd_tile_size = tile_size;
 
 	for (i = 0; i < ARRAY_SIZE(map_abds); i++)
 		abd_free(map_abds[i]);
 
 	if (error != 0) {
 		/* Drop the tiles this mapping added before trying the next. */
-		anyraid_free_tile_map(var);
-		for (i = 0; i < vd->vdev_children; i++) {
-			vdev_anyraid_node_t *van = var->vd_children[i];
-			avl_remove(&var->vd_children_tree, van);
-			van->van_next_offset = 0;
-			avl_add(&var->vd_children_tree, van);
-		}
+		anyraid_free_tile_map(vd);
+		va->vd_checkpoint_tile = INT64_MAX;
 		header = AVL_NEXT(&t, header);
 		kmem_free(*child_capacities, sizeof (**child_capacities) *
 		    count);
 		lasterror = error;
 		goto loop;
 	}
+	anyraid_apply_relocate(vd, rstate, cleaf, have_task, &rtask,
+	    roffset, rtasknum, *child_capacities);
+
 	/*
 	 * Now that we have the tile map read in, we have to reopen the
 	 * children to properly set and handle the min_asize
@@ -805,7 +1224,7 @@ loop:
 		}
 	}
 
-	if (numerrors > var->vd_nparity) {
+	if (numerrors > va->vd_nparity) {
 		vd->vdev_stat.vs_aux = VDEV_AUX_NO_REPLICAS;
 		kmem_free(*child_capacities, sizeof (**child_capacities) *
 		    count);
@@ -834,7 +1253,7 @@ out:
 static int
 anyraid_calculate_size(vdev_t *vd)
 {
-	vdev_anyraid_t *var = vd->vdev_tsd;
+	vdev_anyraid_t *va = vd->vdev_tsd;
 
 	uint64_t smallest_disk_size = UINT64_MAX;
 	uint64_t disk_shift = vdev_anyraid_disk_shift;
@@ -902,14 +1321,14 @@ anyraid_calculate_size(vdev_t *vd)
 		return (SET_ERROR(ENOLCK));
 	}
 
-	var->vd_tile_size = tile_size;
+	va->vd_tile_size = tile_size;
 
 	/*
 	 * Later, we're going to cap the metaslab size at the tile
 	 * size, so we need a tile to hold at least enough to store a
 	 * max-size block, or we'll assert in that code.
 	 */
-	if (var->vd_tile_size < SPA_MAXBLOCKSIZE)
+	if (va->vd_tile_size < SPA_MAXBLOCKSIZE)
 		return (SET_ERROR(ENOSPC));
 	return (0);
 }
@@ -942,14 +1361,14 @@ rc_compar(const void *a, const void *b)
 static uint64_t
 calculate_asize(vdev_t *vd, uint64_t *num_tiles)
 {
-	vdev_anyraid_t *var = vd->vdev_tsd;
+	vdev_anyraid_t *va = vd->vdev_tsd;
 
-	if (var->vd_nparity == 0) {
+	if (va->vd_nparity == 0) {
 		uint64_t count = 0;
 		for (int c = 0; c < vd->vdev_children; c++) {
 			count += num_tiles[c];
 		}
-		return (count * var->vd_tile_size);
+		return (count * va->vd_tile_size);
 	}
 
 	/*
@@ -960,21 +1379,26 @@ calculate_asize(vdev_t *vd, uint64_t *num_tiles)
 	    offsetof(struct tile_count, node));
 	for (int c = 0; c < vd->vdev_children; c++) {
 		if (num_tiles[c] == 0) {
-			ASSERT(vd->vdev_child[c]->vdev_open_error);
+			ASSERTF(vd->vdev_child[c]->vdev_open_error ||
+			    va->vd_contracting_leaf == c, "%d %d",
+			    va->vd_contracting_leaf, c);
 			continue;
 		}
 		struct tile_count *rc = kmem_alloc(sizeof (*rc), KM_SLEEP);
 		rc->disk = c;
 		rc->remaining = num_tiles[c] -
-		    var->vd_children[c]->van_next_offset;
+		    anyraid_freelist_alloc(&va->vd_children[c]->van_freelist);
 		avl_add(&t, rc);
 	}
 
-	uint32_t map_width = var->vd_nparity + 1;
-	uint64_t count = avl_numnodes(&var->vd_tile_map);
+	uint32_t map_width = va->vd_nparity + va->vd_ndata;
+	uint64_t count = avl_numnodes(&va->vd_tile_map);
 	struct tile_count **cur = kmem_alloc(sizeof (*cur) * map_width,
 	    KM_SLEEP);
-	for (;;) {
+	for (int c = 0; c < map_width; c++)
+		cur[c] = NULL;
+	/* Too few children with any capacity to place another tile. */
+	while (avl_numnodes(&t) >= map_width) {
 		/* Grab the nparity + 1 children with the most free capacity */
 		for (int c = 0; c < map_width; c++) {
 			struct tile_count *rc = avl_first(&t);
@@ -985,7 +1409,6 @@ calculate_asize(vdev_t *vd, uint64_t *num_tiles)
 		struct tile_count *rc = cur[map_width - 1];
 		struct tile_count *next = avl_first(&t);
 		uint64_t next_rem = next == NULL ? 0 : next->remaining;
-		ASSERT3U(next_rem, <=, rc->remaining);
 		/* If one of the top N + 1 has no capacity left, we're done */
 		if (rc->remaining == 0)
 			break;
@@ -1007,8 +1430,10 @@ calculate_asize(vdev_t *vd, uint64_t *num_tiles)
 			avl_add(&t, cur[c]);
 		}
 	}
-	for (int c = 0; c < map_width; c++)
-		kmem_free(cur[c], sizeof (*cur[c]));
+	for (int c = 0; c < map_width; c++) {
+		if (cur[c] != NULL && avl_find(&t, cur[c], NULL) == NULL)
+			kmem_free(cur[c], sizeof (*cur[c]));
+	}
 	kmem_free(cur, sizeof (*cur) * map_width);
 	void *cookie = NULL;
 	struct tile_count *node;
@@ -1016,14 +1441,14 @@ calculate_asize(vdev_t *vd, uint64_t *num_tiles)
 	while ((node = avl_destroy_nodes(&t, &cookie)) != NULL)
 		kmem_free(node, sizeof (*node));
 	avl_destroy(&t);
-	return (count * var->vd_tile_size);
+	return (count * va->vd_width * va->vd_tile_size);
 }
 
 static int
 vdev_anyraid_open(vdev_t *vd, uint64_t *asize, uint64_t *max_asize,
     uint64_t *logical_ashift, uint64_t *physical_ashift, cred_t *cr)
 {
-	vdev_anyraid_t *var = vd->vdev_tsd;
+	vdev_anyraid_t *va = vd->vdev_tsd;
 	int lasterror = 0;
 	int numerrors = 0;
 
@@ -1042,7 +1467,7 @@ vdev_anyraid_open(vdev_t *vd, uint64_t *asize, uint64_t *max_asize,
 	/*
 	 * If we have more faulted disks than parity, we can't open the device.
 	 */
-	if (numerrors > var->vd_nparity) {
+	if (numerrors > va->vd_nparity) {
 		vd->vdev_stat.vs_aux = VDEV_AUX_NO_REPLICAS;
 		return (lasterror);
 	}
@@ -1052,8 +1477,10 @@ vdev_anyraid_open(vdev_t *vd, uint64_t *asize, uint64_t *max_asize,
 		child_capacities = kmem_alloc(sizeof (*child_capacities) *
 		    vd->vdev_children, KM_SLEEP);
 		for (uint64_t c = 0; c < vd->vdev_children; c++) {
-			child_capacities[c] = var->vd_children[c]->van_capacity;
+			child_capacities[c] = va->vd_children[c]->van_capacity;
 		}
+		if (va->vd_contracting_leaf != -1)
+			child_capacities[va->vd_contracting_leaf] = 0;
 	} else if (spa_load_state(vd->vdev_spa) != SPA_LOAD_CREATE &&
 	    spa_load_state(vd->vdev_spa) != SPA_LOAD_ERROR &&
 	    spa_load_state(vd->vdev_spa) != SPA_LOAD_NONE) {
@@ -1074,7 +1501,7 @@ vdev_anyraid_open(vdev_t *vd, uint64_t *asize, uint64_t *max_asize,
 			return (lasterror);
 	}
 
-	uint64_t max_size = VDEV_ANYRAID_MAX_TPD * var->vd_tile_size;
+	uint64_t max_size = VDEV_ANYRAID_MAX_TPD * va->vd_tile_size;
 
 	/*
 	 * Calculate the number of tiles each child could fit, then use that
@@ -1092,13 +1519,21 @@ vdev_anyraid_open(vdev_t *vd, uint64_t *asize, uint64_t *max_asize,
 			    VDEV_ANYRAID_TOTAL_MAP_SIZE);
 		} else {
 			ASSERT(child_capacities);
-			casize = child_capacities[c] * var->vd_tile_size;
+			casize = child_capacities[c] * va->vd_tile_size;
 		}
 
-		num_tiles[c] = casize / var->vd_tile_size;
-		avl_remove(&var->vd_children_tree, var->vd_children[c]);
-		var->vd_children[c]->van_capacity = num_tiles[c];
-		avl_add(&var->vd_children_tree, var->vd_children[c]);
+		num_tiles[c] = casize / va->vd_tile_size;
+		avl_remove(&va->vd_children_tree, va->vd_children[c]);
+		/*
+		 * A leaf being contracted away takes no new tiles.  Its
+		 * capacity is recorded as 1 so that the map header still
+		 * holds a valid size for it.
+		 */
+		if (va->vd_contracting_leaf == c)
+			va->vd_children[c]->van_capacity = 1;
+		else
+			va->vd_children[c]->van_capacity = num_tiles[c];
+		avl_add(&va->vd_children_tree, va->vd_children[c]);
 	}
 	*asize = calculate_asize(vd, num_tiles);
 
@@ -1115,10 +1550,10 @@ vdev_anyraid_open(vdev_t *vd, uint64_t *asize, uint64_t *max_asize,
 			cmasize = MIN(max_size, cvd->vdev_max_asize -
 			    VDEV_ANYRAID_TOTAL_MAP_SIZE);
 		} else {
-			cmasize = (child_capacities[c] + 1) * var->vd_tile_size;
+			cmasize = (child_capacities[c] + 1) * va->vd_tile_size;
 		}
 
-		num_tiles[c] = cmasize / var->vd_tile_size;
+		num_tiles[c] = cmasize / va->vd_tile_size;
 	}
 	*max_asize = calculate_asize(vd, num_tiles);
 
@@ -1140,6 +1575,18 @@ vdev_anyraid_open(vdev_t *vd, uint64_t *asize, uint64_t *max_asize,
 	return (0);
 }
 
+int
+vdev_anyraid_load(vdev_t *vd)
+{
+	vdev_anyraid_t *va = vd->vdev_tsd;
+
+	if (va->vd_relocate.var_state == ARS_NONE ||
+	    va->vd_relocate.var_state == ARS_FINISHED)
+		return (0);
+
+	return (tasklist_read(vd));
+}
+
 /*
  * We cap the metaslab size at the tile size. This prevents us from having to
  * split IOs across multiple tiles, which would be complex extra logic for
@@ -1148,60 +1595,142 @@ vdev_anyraid_open(vdev_t *vd, uint64_t *asize, uint64_t *max_asize,
 static void
 vdev_anyraid_metaslab_size(vdev_t *vd, uint64_t *shiftp)
 {
-	vdev_anyraid_t *var = vd->vdev_tsd;
-	*shiftp = MIN(*shiftp, highbit64(var->vd_tile_size) - 1);
+	vdev_anyraid_t *va = vd->vdev_tsd;
+	*shiftp = MIN(*shiftp, highbit64(va->vd_tile_size) - 1);
 }
 
 static void
 vdev_anyraid_close(vdev_t *vd)
 {
-	vdev_anyraid_t *var = vd->vdev_tsd;
+	vdev_anyraid_t *va = vd->vdev_tsd;
 	for (int c = 0; c < vd->vdev_children; c++) {
 		if (vd->vdev_child[c] != NULL)
 			vdev_close(vd->vdev_child[c]);
 	}
 	if (vd->vdev_reopening)
 		return;
-	anyraid_free_tile_map(var);
-}
+	anyraid_free_tile_map(vd);
+	va->vd_checkpoint_tile = INT64_MAX;
+	va->vd_contracting_leaf = -1;
 
-/*
- * I/O related functions.
- */
+	if (vd->vdev_spa->spa_anyraid_relocate == &va->vd_relocate)
+		vd->vdev_spa->spa_anyraid_relocate = NULL;
+	vdev_anyraid_relocate_t *var = &va->vd_relocate;
+	vdev_anyraid_relocate_task_t *vart;
+	while ((vart = list_remove_head(&var->var_list)))
+		kmem_free(vart, sizeof (*vart));
+	while ((vart = list_remove_head(&var->var_done_list)))
+		kmem_free(vart, sizeof (*vart));
+	var->var_synced_offset = var->var_offset = 0;
+	var->var_synced_task = var->var_task = 0;
+	var->var_state = ARS_NONE;
+}
 
 /*
  * Configure the mirror_map and then hand the write off to the normal mirror
  * logic.
  */
 static void
-vdev_anyraid_mirror_start(zio_t *zio, anyraid_tile_t *tile)
+vdev_anyraid_mirror_start(zio_t *zio, anyraid_tile_t *tile,
+    vdev_anyraid_relocate_task_t *task, zfs_locked_range_t *lr)
 {
 	vdev_t *vd = zio->io_vd;
-	vdev_anyraid_t *var = vd->vdev_tsd;
-	mirror_map_t *mm = vdev_mirror_map_alloc(var->vd_nparity + 1, B_FALSE,
+	vdev_anyraid_t *va = vd->vdev_tsd;
+	mirror_map_t *mm = vdev_mirror_map_alloc(va->vd_nparity + 1, B_FALSE,
 	    B_FALSE);
-	uint64_t rsize = var->vd_tile_size;
+	uint64_t tsize = va->vd_tile_size;
 
 	anyraid_tile_node_t *atn = list_head(&tile->at_list);
 	for (int c = 0; c < mm->mm_children; c++) {
+		uint8_t disk;
+		uint16_t offset;
+		if (task && task->vart_source_disk == atn->atn_disk) {
+			disk = task->vart_dest_disk;
+			offset = task->vart_dest_idx;
+		} else {
+			disk = atn->atn_disk;
+			offset = atn->atn_tile_idx;
+		}
 		ASSERT(atn);
 		mirror_child_t *mc = &mm->mm_child[c];
-		vdev_t *cvd = vd->vdev_child[atn->atn_disk];
+		vdev_t *cvd = vd->vdev_child[disk];
 		mc->mc_vd = cvd;
 		mc->mc_offset = VDEV_ANYRAID_START_OFFSET +
-		    atn->atn_tile_idx * rsize + zio->io_offset % rsize;
-		/* A child that failed to open may be too small for it */
-		ASSERT(vdev_is_dead(cvd) || mc->mc_offset <
-		    cvd->vdev_psize - VDEV_LABEL_END_SIZE);
+		    (uint64_t)offset * tsize + zio->io_offset % tsize;
+		ASSERT3U(mc->mc_offset, <, cvd->vdev_psize -
+		    VDEV_LABEL_END_SIZE);
 		mm->mm_rebuilding = mc->mc_rebuilding = B_FALSE;
 		atn = list_next(&tile->at_list, atn);
 	}
 	ASSERT(atn == NULL);
 
+	zio->io_aux_vsd = lr;
 	zio->io_vsd = mm;
 	zio->io_vsd_ops = &vdev_mirror_vsd_ops;
 
 	vdev_mirror_io_start_impl(zio, mm);
+}
+
+/*
+ * Translate the allocated and configured raidz map to use the proper disks
+ * based on the anyraid tile mapping.
+ */
+static void
+vdev_anyraid_raidz_map_translate(vdev_t *vd, raidz_map_t *rm,
+    anyraid_tile_t *tile, vdev_anyraid_relocate_task_t *task)
+{
+	vdev_anyraid_t *va = vd->vdev_tsd;
+	ASSERT3U(rm->rm_nrows, ==, 1);
+	raidz_row_t *rr = rm->rm_row[0];
+	anyraid_tile_node_t **mapping = kmem_zalloc(sizeof (*mapping) *
+	    va->vd_width, KM_SLEEP);
+	ASSERT(tile);
+	anyraid_tile_node_t *atn = list_head(&tile->at_list);
+	for (int i = 0; i < va->vd_width; i++) {
+		ASSERT(atn);
+		mapping[i] = atn;
+		atn = list_next(&tile->at_list, atn);
+	}
+	ASSERT3U(rr->rr_scols, <=, va->vd_width);
+	for (uint64_t c = 0; c < rr->rr_scols; c++) {
+		raidz_col_t *rc = &rr->rr_col[c];
+		atn = mapping[rc->rc_devidx];
+		uint8_t disk;
+		uint16_t offset;
+		if (task && task->vart_source_disk == atn->atn_disk) {
+			disk = task->vart_dest_disk;
+			offset = task->vart_dest_idx;
+		} else {
+			disk = atn->atn_disk;
+			offset = atn->atn_tile_idx;
+		}
+		uint64_t tile_off = rc->rc_offset % va->vd_tile_size;
+		uint64_t disk_off = tile_off +
+		    (uint64_t)offset * va->vd_tile_size;
+		rc->rc_offset = VDEV_ANYRAID_START_OFFSET + disk_off;
+		rc->rc_devidx = disk;
+	}
+	kmem_free(mapping, sizeof (*mapping) * va->vd_width);
+}
+
+/*
+ * Configure the raidz_map and then hand the write off to the normal raidz
+ * logic.
+ */
+static void
+vdev_anyraid_raidz_start(zio_t *zio, anyraid_tile_t *tile,
+    vdev_anyraid_relocate_task_t *task, zfs_locked_range_t *lr)
+{
+	vdev_t *vd = zio->io_vd;
+	vdev_anyraid_t *va = vd->vdev_tsd;
+	raidz_map_t *rm = vdev_raidz_map_alloc(zio, vd->vdev_ashift,
+	    va->vd_width, va->vd_nparity);
+	vdev_anyraid_raidz_map_translate(vd, rm, tile, task);
+
+	zio->io_vsd = rm;
+	zio->io_vsd_ops = &vdev_raidz_vsd_ops;
+	zio->io_aux_vsd = lr;
+	vdev_raidz_io_start_impl(zio, rm, va->vd_width, va->vd_width);
 }
 
 typedef struct anyraid_map {
@@ -1209,24 +1738,26 @@ typedef struct anyraid_map {
 } anyraid_map_t;
 
 static void
+vdev_anyraid_child_done(zio_t *zio)
+{
+	zio_t *pio = zio->io_private;
+	mutex_enter(&pio->io_lock);
+	pio->io_error = zio_worst_error(pio->io_error, zio->io_error);
+	mutex_exit(&pio->io_lock);
+}
+
+static void
 vdev_anyraid_map_free_vsd(zio_t *zio)
 {
-	anyraid_map_t *mm = zio->io_vsd;
-	abd_free(mm->am_abd);
-	mm->am_abd = NULL;
-	kmem_free(mm, sizeof (*mm));
+	anyraid_map_t *am = zio->io_vsd;
+	abd_free(am->am_abd);
+	am->am_abd = NULL;
+	kmem_free(am, sizeof (*am));
 }
 
 const zio_vsd_ops_t vdev_anyraid_vsd_ops = {
 	.vsd_free = vdev_anyraid_map_free_vsd,
 };
-
-static void
-vdev_anyraid_child_done(zio_t *zio)
-{
-	zio_t *pio = zio->io_private;
-	pio->io_error = zio_worst_error(pio->io_error, zio->io_error);
-}
 
 /*
  * How many more stripes of the given width the free tiles can form, with at
@@ -1273,7 +1804,7 @@ anyraid_free_stripes(const uint64_t *nfree, int children, uint_t width)
 static boolean_t
 anyraid_pick_writeable(vdev_t *vd, vdev_anyraid_node_t **vans, uint_t width)
 {
-	vdev_anyraid_t *var = vd->vdev_tsd;
+	vdev_anyraid_t *va = vd->vdev_tsd;
 	int children = vd->vdev_children;
 	int c;
 
@@ -1291,9 +1822,9 @@ anyraid_pick_writeable(vdev_t *vd, vdev_anyraid_node_t **vans, uint_t width)
 	    KM_SLEEP);
 	uint_t nlive = 0;
 	uint_t ndead = 0;
-	for (vdev_anyraid_node_t *van = avl_first(&var->vd_children_tree);
-	    van != NULL; van = AVL_NEXT(&var->vd_children_tree, van)) {
-		int32_t left = van->van_capacity - van->van_next_offset;
+	for (vdev_anyraid_node_t *van = avl_first(&va->vd_children_tree);
+	    van != NULL; van = AVL_NEXT(&va->vd_children_tree, van)) {
+		int64_t left = anyraid_child_free(va, van);
 		nfree[van->van_id] = MAX(left, 0);
 		if (left <= 0)
 			continue;
@@ -1326,77 +1857,128 @@ anyraid_pick_writeable(vdev_t *vd, vdev_anyraid_node_t **vans, uint_t width)
 static anyraid_tile_t *
 vdev_anyraid_map_impl(vdev_t *vd, uint64_t tile_id, avl_index_t where)
 {
-	vdev_anyraid_t *var = vd->vdev_tsd;
+	vdev_anyraid_t *va = vd->vdev_tsd;
+	ASSERT(RW_WRITE_HELD(&va->vd_lock));
 	anyraid_tile_t *tile = kmem_alloc(sizeof (*tile), KM_SLEEP);
 	tile->at_tile_id = tile_id;
+	/* Not synced until vdev_anyraid_write_map_sync() records it. */
 	tile->at_synced = UINT64_MAX - VDEV_ANYRAID_MAP_COPIES;
 	list_create(&tile->at_list, sizeof (anyraid_tile_node_t),
 	    offsetof(anyraid_tile_node_t, atn_node));
 
-	uint_t width = var->vd_nparity + 1;
+	uint_t width = va->vd_nparity + va->vd_ndata;
 	vdev_anyraid_node_t **vans = kmem_alloc(sizeof (*vans) * width,
 	    KM_SLEEP);
 	boolean_t picked = anyraid_pick_writeable(vd, vans, width);
-	for (int i = 0; i < width; i++) {
-		if (!picked)
-			vans[i] = avl_first(&var->vd_children_tree);
-		ASSERT(vans[i] && vans[i]->van_next_offset <
-		    vans[i]->van_capacity);
-		avl_remove(&var->vd_children_tree, vans[i]);
-
+	if (!picked) {
+		/* The children with the most free tiles, one tile each. */
+		vdev_anyraid_node_t *van = avl_first(&va->vd_children_tree);
+		while (van != NULL && van->van_id == va->vd_contracting_leaf)
+			van = AVL_NEXT(&va->vd_children_tree, van);
+		for (uint_t i = 0; i < width; i++) {
+			VERIFY3P(van, !=, NULL);
+			VERIFY3S(anyraid_child_free(va, van), >, 0);
+			vans[i] = van;
+			van = AVL_NEXT(&va->vd_children_tree, van);
+			while (van != NULL &&
+			    van->van_id == va->vd_contracting_leaf)
+				van = AVL_NEXT(&va->vd_children_tree, van);
+		}
+	}
+	for (uint_t i = 0; i < width; i++) {
+		VERIFY3S(anyraid_child_free(va, vans[i]), >, 0);
+		avl_remove(&va->vd_children_tree, vans[i]);
+	}
+	for (uint_t i = 0; i < width; i++) {
 		anyraid_tile_node_t *atn =
 		    kmem_alloc(sizeof (*atn), KM_SLEEP);
 		atn->atn_disk = vans[i]->van_id;
 		atn->atn_tile_idx =
-		    vans[i]->van_next_offset++;
+		    anyraid_freelist_pop(&vans[i]->van_freelist);
+		VERIFY3U(atn->atn_tile_idx, <, vans[i]->van_capacity);
 		list_insert_tail(&tile->at_list, atn);
 	}
-	for (int i = 0; i < width; i++)
-		avl_add(&var->vd_children_tree, vans[i]);
+	for (uint_t i = 0; i < width; i++)
+		avl_add(&va->vd_children_tree, vans[i]);
 
 	kmem_free(vans, sizeof (*vans) * width);
-	avl_insert(&var->vd_tile_map, tile, where);
+	avl_insert(&va->vd_tile_map, tile, where);
 	return (tile);
 }
 
 void
 vdev_anyraid_map(vdev_t *vd, uint64_t offset)
 {
-	vdev_anyraid_t *var = vd->vdev_tsd;
-	uint64_t rsize = var->vd_tile_size;
-	uint64_t tile_id = offset / rsize;
+	vdev_anyraid_t *va = vd->vdev_tsd;
+	uint64_t tile_id = offset / (va->vd_tile_size * va->vd_width);
 
 	anyraid_tile_t search;
 	search.at_tile_id = tile_id;
 	avl_index_t where;
-	rw_enter(&var->vd_lock, RW_WRITER);
-	anyraid_tile_t *tile = avl_find(&var->vd_tile_map, &search,
+	rw_enter(&va->vd_lock, RW_WRITER);
+	anyraid_tile_t *tile = avl_find(&va->vd_tile_map, &search,
 	    &where);
 	if (tile != NULL) {
 		/*
 		 * In this case the tile is mapped, just not synced yet; we can
 		 * return.
 		 */
-		rw_exit(&var->vd_lock);
+		rw_exit(&va->vd_lock);
 		return;
 	}
 	(void) vdev_anyraid_map_impl(vd, tile_id, where);
-	rw_exit(&var->vd_lock);
+	rw_exit(&va->vd_lock);
+}
+
+/*
+ * Relocation copies one column of one logical tile at a time, and its
+ * progress, range locks and failure offsets are kept in "column space": the
+ * offset of a column sector within logical tile T is T * tile_size plus its
+ * offset inside the column.  That does not depend on which child holds the
+ * column, so I/O to the tile and the copy of its column can be ordered by one
+ * range lock.  Return the column-space range that a logical I/O can touch.
+ * For raidz this is a superset; it is only used for ordering, and to decide
+ * that a range has been copied in full.
+ */
+static void
+anyraid_column_range(vdev_t *vd, uint64_t offset, uint64_t size,
+    uint64_t *startp, uint64_t *endp)
+{
+	vdev_anyraid_t *va = vd->vdev_tsd;
+	uint64_t ts = va->vd_tile_size;
+
+	if (va->vd_parity_type != VAP_RAIDZ) {
+		*startp = offset;
+		*endp = offset + size;
+		return;
+	}
+	uint_t ashift = vd->vdev_ashift;
+	uint64_t width = va->vd_width;
+	uint64_t ndata = width - va->vd_nparity;
+	uint64_t b = offset >> ashift;
+	uint64_t sectors = MAX(size >> ashift, 1);
+	uint64_t rows = (sectors + ndata - 1) / ndata + 1;
+	uint64_t tile_end = (offset / (ts * width) + 1) * ts;
+
+	*startp = (b / width) << ashift;
+	*endp = MIN(*startp + (rows << ashift), tile_end);
 }
 
 static void
 vdev_anyraid_io_start(zio_t *zio)
 {
 	vdev_t *vd = zio->io_vd;
-	vdev_anyraid_t *var = vd->vdev_tsd;
-	uint64_t rsize = var->vd_tile_size;
+	vdev_anyraid_t *va = vd->vdev_tsd;
+	uint64_t tsize = va->vd_tile_size * va->vd_width;
 
-	uint64_t start_tile_id = zio->io_offset / rsize;
+	uint64_t start_tile_id = zio->io_offset / tsize;
+	ASSERT3U((zio->io_offset + zio->io_size - 1) / tsize, ==,
+	    start_tile_id);
 	anyraid_tile_t search;
 	search.at_tile_id = start_tile_id;
 	avl_index_t where;
-	rw_enter(&var->vd_lock, RW_READER);
-	anyraid_tile_t *tile = avl_find(&var->vd_tile_map, &search,
+	rw_enter(&va->vd_lock, RW_READER);
+	anyraid_tile_t *tile = avl_find(&va->vd_tile_map, &search,
 	    &where);
 
 	/*
@@ -1406,9 +1988,9 @@ vdev_anyraid_io_start(zio_t *zio)
 	 * beat us to it.
 	 */
 	if (tile == NULL) {
-		rw_exit(&var->vd_lock);
-		rw_enter(&var->vd_lock, RW_WRITER);
-		tile = avl_find(&var->vd_tile_map, &search, &where);
+		rw_exit(&va->vd_lock);
+		rw_enter(&va->vd_lock, RW_WRITER);
+		tile = avl_find(&va->vd_tile_map, &search, &where);
 	}
 	if (tile == NULL) {
 		ASSERT3U(zio->io_type, ==, ZIO_TYPE_WRITE);
@@ -1416,33 +1998,85 @@ vdev_anyraid_io_start(zio_t *zio)
 		    (u_longlong_t)start_tile_id, zio);
 		tile = vdev_anyraid_map_impl(vd, start_tile_id, where);
 	}
-	rw_exit(&var->vd_lock);
 
-	ASSERT3U(zio->io_offset % rsize + zio->io_size, <=,
-	    var->vd_tile_size);
+	uint64_t cstart, cend;
+	anyraid_column_range(vd, zio->io_offset, zio->io_size, &cstart,
+	    &cend);
+	zfs_locked_range_t *lr = zfs_rangelock_enter(&va->vd_rangelock,
+	    cstart, cend - cstart, RL_READER);
 
-	if (var->vd_nparity > 0) {
-		vdev_anyraid_mirror_start(zio, tile);
-		zio_execute(zio_batch_rele(zio));
-		return;
+	/*
+	 * While a column of this tile is being copied, the part already
+	 * copied is accessed at its new location.  Metaslabs of the tile are
+	 * disabled during the copy, so only repair writes can land in it; an
+	 * I/O that is only partly copied goes to the old location, which
+	 * still holds the data, and the scrub that follows every relocation
+	 * repairs the new one.
+	 */
+	vdev_anyraid_relocate_task_t *task = NULL;
+	if (va->vd_relocate.var_state == ARS_SCANNING) {
+		vdev_anyraid_relocate_t *var = &va->vd_relocate;
+		mutex_enter(&var->var_lock);
+		vdev_anyraid_relocate_task_t *vart = list_head(&var->var_list);
+		if (vart && vart->vart_tile == tile->at_tile_id &&
+		    var->var_task == vart->vart_task &&
+		    var->var_offset != UINT64_MAX &&
+		    var->var_offset >= cend &&
+		    (var->var_failed_task != vart->vart_task ||
+		    var->var_failed_offset >= cend)) {
+			task = kmem_alloc(sizeof (*task), KM_SLEEP);
+			*task = *vart;
+		}
+		mutex_exit(&var->var_lock);
+	}
+	rw_exit(&va->vd_lock);
+
+	switch (va->vd_parity_type) {
+		case VAP_MIRROR:
+			if (va->vd_nparity > 0) {
+				/* The mirror code opens its own batch. */
+				vdev_anyraid_mirror_start(zio, tile, task, lr);
+				if (task)
+					kmem_free(task, sizeof (*task));
+				zio_execute(zio_batch_rele(zio));
+				return;
+			}
+			break;
+		case VAP_RAIDZ:
+			zio_batch_create(zio);
+			vdev_anyraid_raidz_start(zio, tile, task, lr);
+			if (task)
+				kmem_free(task, sizeof (*task));
+			zio_execute(zio_batch_rele(zio));
+			return;
+		default:
+			PANIC("Invalid parity type: %d", va->vd_parity_type);
 	}
 
+	/* Single copy: one child I/O. */
 	anyraid_tile_node_t *atn = list_head(&tile->at_list);
-	vdev_t *cvd = vd->vdev_child[atn->atn_disk];
-	uint64_t child_offset = atn->atn_tile_idx * rsize +
-	    zio->io_offset % rsize;
-	child_offset += VDEV_ANYRAID_START_OFFSET;
+	uint8_t disk = atn->atn_disk;
+	uint16_t idx = atn->atn_tile_idx;
+	if (task != NULL && task->vart_source_disk == disk) {
+		disk = task->vart_dest_disk;
+		idx = task->vart_dest_idx;
+	}
+	if (task)
+		kmem_free(task, sizeof (*task));
+	vdev_t *cvd = vd->vdev_child[disk];
+	uint64_t child_offset = VDEV_ANYRAID_START_OFFSET +
+	    (uint64_t)idx * va->vd_tile_size + zio->io_offset % tsize;
 
 	anyraid_map_t *mm = kmem_alloc(sizeof (*mm), KM_SLEEP);
 	mm->am_abd = abd_get_offset(zio->io_abd, 0);
 	zio->io_vsd = mm;
 	zio->io_vsd_ops = &vdev_anyraid_vsd_ops;
+	zio->io_aux_vsd = lr;
 
-	zio_t *cio = zio_vdev_child_io(zio, zio->io_bp, cvd, child_offset,
+	zio_t *cio = zio_vdev_child_io(zio, NULL, cvd, child_offset,
 	    mm->am_abd, zio->io_size, zio->io_type, zio->io_priority, 0,
 	    vdev_anyraid_child_done, zio);
 	zio_nowait(cio);
-
 	zio_execute(zio);
 }
 
@@ -1450,17 +2084,34 @@ static void
 vdev_anyraid_io_done(zio_t *zio)
 {
 	vdev_t *vd = zio->io_vd;
-	vdev_anyraid_t *var = vd->vdev_tsd;
+	vdev_anyraid_t *va = vd->vdev_tsd;
 
-	if (var->vd_nparity > 0)
-		vdev_mirror_io_done(zio);
+	switch (va->vd_parity_type) {
+		case VAP_MIRROR:
+			if (va->vd_nparity > 0) {
+				vdev_mirror_io_done(zio);
+				break;
+			}
+			break;
+		case VAP_RAIDZ:
+			vdev_raidz_io_done(zio);
+			break;
+		default:
+			panic("Invalid parity type: %d", va->vd_parity_type);
+	}
+	if (zio->io_stage != ZIO_STAGE_VDEV_IO_DONE)
+		return;
+	zfs_locked_range_t *lr = zio->io_aux_vsd;
+	ASSERT(lr);
+	zfs_rangelock_exit(lr);
+	zio->io_aux_vsd = NULL;
 }
 
 static void
 vdev_anyraid_state_change(vdev_t *vd, int faulted, int degraded)
 {
-	vdev_anyraid_t *var = vd->vdev_tsd;
-	if (faulted > var->vd_nparity) {
+	vdev_anyraid_t *va = vd->vdev_tsd;
+	if (faulted > va->vd_nparity) {
 		vdev_set_state(vd, B_FALSE, VDEV_STATE_CANT_OPEN,
 		    VDEV_AUX_NO_REPLICAS);
 	} else if (degraded + faulted != 0) {
@@ -1481,20 +2132,21 @@ vdev_anyraid_need_resilver(vdev_t *vd, const dva_t *dva, size_t psize,
     uint64_t phys_birth)
 {
 	(void) psize;
-	vdev_anyraid_t *var = vd->vdev_tsd;
+	vdev_anyraid_t *va = vd->vdev_tsd;
 
 	if (phys_birth != TXG_UNKNOWN && !vdev_dtl_contains(vd, DTL_PARTIAL,
 	    phys_birth, 1))
 		return (B_FALSE);
 
-	uint64_t start_tile_id = DVA_GET_OFFSET(dva) / var->vd_tile_size;
+	uint64_t start_tile_id = DVA_GET_OFFSET(dva) /
+	    (va->vd_tile_size * va->vd_width);
 	anyraid_tile_t search;
 	search.at_tile_id = start_tile_id;
 	avl_index_t where;
-	rw_enter(&var->vd_lock, RW_READER);
-	anyraid_tile_t *tile = avl_find(&var->vd_tile_map, &search,
+	rw_enter(&va->vd_lock, RW_READER);
+	anyraid_tile_t *tile = avl_find(&va->vd_tile_map, &search,
 	    &where);
-	rw_exit(&var->vd_lock);
+	rw_exit(&va->vd_lock);
 	/*
 	 * We should pretty much never hit this case, but it is possible if we
 	 * are forced to import a tile map that doesn't have the latest
@@ -1533,41 +2185,85 @@ vdev_anyraid_xlate(vdev_t *cvd, const zfs_range_seg64_t *logical_rs,
     zfs_range_seg64_t *physical_rs, zfs_range_seg64_t *remain_rs)
 {
 	vdev_t *anyraidvd = cvd->vdev_parent;
-	ASSERT3P(anyraidvd->vdev_ops, ==, &vdev_anyraid_ops);
-	vdev_anyraid_t *var = anyraidvd->vdev_tsd;
-	uint64_t rsize = var->vd_tile_size;
+	ASSERT(vdev_is_anyraid(anyraidvd));
+	vdev_anyraid_t *va = anyraidvd->vdev_tsd;
+	uint64_t ptsize = va->vd_tile_size;
+	uint64_t ltsize = ptsize * va->vd_width;
 
-	uint64_t start_tile_id = logical_rs->rs_start / rsize;
-	ASSERT3U(start_tile_id, ==, (logical_rs->rs_end - 1) / rsize);
+	uint64_t start_tile_id = logical_rs->rs_start / ltsize;
+	ASSERT3U(start_tile_id, ==, (logical_rs->rs_end - 1) / ltsize);
 	anyraid_tile_t search;
 	search.at_tile_id = start_tile_id;
 	avl_index_t where;
-	rw_enter(&var->vd_lock, RW_READER);
-	anyraid_tile_t *tile = avl_find(&var->vd_tile_map, &search,
+	rw_enter(&va->vd_lock, RW_READER);
+	anyraid_tile_t *tile = avl_find(&va->vd_tile_map, &search,
 	    &where);
-	rw_exit(&var->vd_lock);
-	// This tile doesn't exist yet
+	/* Not mapped yet, or no column of it is on this child. */
 	if (tile == NULL) {
+		rw_exit(&va->vd_lock);
 		physical_rs->rs_start = physical_rs->rs_end = 0;
 		return;
 	}
+	uint64_t idx = 0;
 	anyraid_tile_node_t *atn = list_head(&tile->at_list);
-	for (; atn != NULL; atn = list_next(&tile->at_list, atn))
+	for (; atn != NULL; atn = list_next(&tile->at_list, atn), idx++)
 		if (anyraidvd->vdev_child[atn->atn_disk] == cvd)
 			break;
-	// The tile exists, but isn't stored on this child
 	if (atn == NULL) {
+		rw_exit(&va->vd_lock);
 		physical_rs->rs_start = physical_rs->rs_end = 0;
 		return;
 	}
+	uint64_t tile_idx = atn->atn_tile_idx;
+	rw_exit(&va->vd_lock);
 
-	uint64_t child_offset = atn->atn_tile_idx * rsize +
-	    logical_rs->rs_start % rsize;
-	child_offset += VDEV_ANYRAID_START_OFFSET;
-	uint64_t size = logical_rs->rs_end - logical_rs->rs_start;
+	switch (va->vd_parity_type) {
+		case VAP_MIRROR:
+		{
+			uint64_t child_offset = VDEV_ANYRAID_START_OFFSET +
+			    tile_idx * ptsize + logical_rs->rs_start % ptsize;
+			uint64_t size = logical_rs->rs_end -
+			    logical_rs->rs_start;
 
-	physical_rs->rs_start = child_offset;
-	physical_rs->rs_end = child_offset + size;
+			physical_rs->rs_start = child_offset;
+			physical_rs->rs_end = child_offset + size;
+			break;
+		}
+		case VAP_RAIDZ:
+		{
+			uint64_t width = va->vd_width;
+			uint64_t tgt_col = idx;
+			uint64_t ashift = anyraidvd->vdev_ashift;
+			uint64_t tile_start = VDEV_ANYRAID_START_OFFSET +
+			    tile_idx * ptsize;
+			uint64_t tile_base = start_tile_id * ltsize;
+
+			/* rs_end may be the end of the tile itself. */
+			uint64_t b_start =
+			    (logical_rs->rs_start - tile_base) >> ashift;
+			uint64_t b_end =
+			    (logical_rs->rs_end - tile_base) >> ashift;
+
+			uint64_t start_row = 0;
+			/* avoid underflow */
+			if (b_start > tgt_col) {
+				start_row = ((b_start - tgt_col - 1) / width) +
+				    1;
+			}
+
+			uint64_t end_row = 0;
+			if (b_end > tgt_col)
+				end_row = ((b_end - tgt_col - 1) / width) + 1;
+
+			physical_rs->rs_start =
+			    tile_start + (start_row << ashift);
+			physical_rs->rs_end =
+			    tile_start + (end_row << ashift);
+			break;
+		}
+		default:
+			panic("Invalid parity type: %d", va->vd_parity_type);
+	}
 	remain_rs->rs_start = 0;
 	remain_rs->rs_end = 0;
 }
@@ -1575,8 +2271,8 @@ vdev_anyraid_xlate(vdev_t *cvd, const zfs_range_seg64_t *logical_rs,
 static uint64_t
 vdev_anyraid_nparity(vdev_t *vd)
 {
-	vdev_anyraid_t *var = vd->vdev_tsd;
-	return (var->vd_nparity);
+	vdev_anyraid_t *va = vd->vdev_tsd;
+	return (va->vd_nparity);
 }
 
 static uint64_t
@@ -1646,24 +2342,77 @@ vdev_anyraid_write_map_done(zio_t *zio)
 		atomic_inc_64(good_writes);
 }
 
+/*
+ * Record relocation progress in a map header.  The task being copied is
+ * recorded with the progress synced in this txg, so that an import resumes
+ * the copy where the synced progress left it.
+ */
+static void
+anyraid_header_add_relocate(vdev_anyraid_t *va, nvlist_t *header)
+{
+	vdev_anyraid_relocate_t *var = &va->vd_relocate;
+
+	if (var->var_state == ARS_NONE || var->var_state == ARS_FINISHED)
+		return;
+	fnvlist_add_uint32(header, VDEV_ANYRAID_HEADER_RELOC_STATE,
+	    (uint32_t)var->var_state);
+	if (va->vd_contracting_leaf != -1) {
+		fnvlist_add_uint32(header,
+		    VDEV_ANYRAID_HEADER_CONTRACTING_LEAF,
+		    va->vd_contracting_leaf);
+	}
+	if (var->var_state != ARS_SCANNING)
+		return;
+
+	mutex_enter(&var->var_lock);
+	uint64_t task = var->var_synced_task;
+	vdev_anyraid_relocate_task_t *vart = NULL;
+	for (vart = list_head(&var->var_done_list); vart != NULL;
+	    vart = list_next(&var->var_done_list, vart)) {
+		if (vart->vart_task == task)
+			break;
+	}
+	if (vart == NULL) {
+		for (vart = list_head(&var->var_list); vart != NULL;
+		    vart = list_next(&var->var_list, vart)) {
+			if (vart->vart_task == task)
+				break;
+		}
+	}
+	VERIFY3P(vart, !=, NULL);
+	nvlist_t *rebal_task = fnvlist_alloc();
+	fnvlist_add_uint32(rebal_task, VART_TILE, vart->vart_tile);
+	fnvlist_add_uint8(rebal_task, VART_SOURCE_DISK,
+	    vart->vart_source_disk);
+	fnvlist_add_uint8(rebal_task, VART_DEST_DISK, vart->vart_dest_disk);
+	fnvlist_add_uint16(rebal_task, VART_SOURCE_OFF,
+	    vart->vart_source_idx);
+	fnvlist_add_uint16(rebal_task, VART_DEST_OFF, vart->vart_dest_idx);
+	fnvlist_add_uint64(rebal_task, VART_OFFSET, var->var_synced_offset);
+	fnvlist_add_uint32(rebal_task, VART_TASK, (uint32_t)task);
+	mutex_exit(&var->var_lock);
+	fnvlist_add_nvlist(header, VDEV_ANYRAID_HEADER_CUR_TASK, rebal_task);
+	fnvlist_free(rebal_task);
+}
+
 void
 vdev_anyraid_write_map_sync(vdev_t *vd, zio_t *pio, uint64_t txg,
     uint64_t *good_writes, int flags, vdev_config_sync_status_t status)
 {
 	vdev_t *anyraidvd = vd->vdev_top;
-	ASSERT3P(anyraidvd->vdev_ops, ==, &vdev_anyraid_ops);
+	ASSERT(vdev_is_anyraid(anyraidvd));
 	spa_t *spa = vd->vdev_spa;
-	vdev_anyraid_t *var = anyraidvd->vdev_tsd;
+	vdev_anyraid_t *va = anyraidvd->vdev_tsd;
 	uint32_t header_size =
 	    VDEV_ANYRAID_MAP_HEADER_SIZE(vd->vdev_top->vdev_ashift);
 	uint32_t nvl_bytes = VDEV_ANYRAID_NVL_BYTES(vd->vdev_top->vdev_ashift);
 	/* Every leaf of this vdev writes the same copy in a given txg. */
-	if (var->vd_last_map_txg != txg) {
-		var->vd_last_map = (var->vd_last_map + 1) %
+	if (va->vd_last_map_txg != txg) {
+		va->vd_last_map = (va->vd_last_map + 1) %
 		    VDEV_ANYRAID_MAP_COPIES;
-		var->vd_last_map_txg = txg;
+		va->vd_last_map_txg = txg;
 	}
-	uint8_t update_target = var->vd_last_map;
+	uint8_t update_target = va->vd_last_map;
 	uint64_t base_offset = vdev_anyraid_header_offset(vd, update_target);
 
 	abd_t *header_abd =
@@ -1677,8 +2426,8 @@ vdev_anyraid_write_map_sync(vdev_t *vd, zio_t *pio, uint64_t txg,
 	uint8_t written = 0;
 	void *buf = abd_borrow_buf(map_abd, SPA_MAXBLOCKSIZE);
 
-	rw_enter(&var->vd_lock, RW_READER);
-	anyraid_tile_t *cur = avl_first(&var->vd_tile_map);
+	rw_enter(&va->vd_lock, RW_READER);
+	anyraid_tile_t *cur = avl_first(&va->vd_tile_map);
 	anyraid_tile_node_t *curn = cur != NULL ?
 	    list_head(&cur->at_list) : NULL;
 	uint32_t buf_offset = 0, prev_id = UINT32_MAX;
@@ -1686,10 +2435,10 @@ vdev_anyraid_write_map_sync(vdev_t *vd, zio_t *pio, uint64_t txg,
 	/* Write out each sub-tile in turn */
 	while (cur) {
 		if (status == VDEV_CONFIG_REWINDING_CHECKPOINT &&
-		    cur->at_tile_id > var->vd_checkpoint_tile)
+		    cur->at_tile_id > va->vd_checkpoint_tile)
 			break;
 
-		anyraid_tile_t *next = AVL_NEXT(&var->vd_tile_map, cur);
+		anyraid_tile_t *next = AVL_NEXT(&va->vd_tile_map, cur);
 		IMPLY(prev_id != UINT32_MAX, cur->at_tile_id >= prev_id);
 		/*
 		 * Determine if we need to write a skip entry before the
@@ -1737,15 +2486,15 @@ vdev_anyraid_write_map_sync(vdev_t *vd, zio_t *pio, uint64_t txg,
 	}
 
 	if (status == VDEV_CONFIG_NO_CHECKPOINT) {
-		var->vd_checkpoint_tile = INT64_MAX;
+		va->vd_checkpoint_tile = INT64_MAX;
 	} else if (status == VDEV_CONFIG_CREATING_CHECKPOINT) {
-		anyraid_tile_t *at = avl_last(&var->vd_tile_map);
+		anyraid_tile_t *at = avl_last(&va->vd_tile_map);
 		if (at)
-			var->vd_checkpoint_tile = at->at_tile_id;
+			va->vd_checkpoint_tile = at->at_tile_id;
 		else
-			var->vd_checkpoint_tile = -1;
+			va->vd_checkpoint_tile = -1;
 	}
-	rw_exit(&var->vd_lock);
+	rw_exit(&va->vd_lock);
 
 	abd_return_buf_copy(map_abd, buf, SPA_MAXBLOCKSIZE);
 	map_write_issue(zio, vd, base_offset, written, buf_offset, map_abd,
@@ -1766,9 +2515,9 @@ vdev_anyraid_write_map_sync(vdev_t *vd, zio_t *pio, uint64_t txg,
 		    anyraidvd->vdev_child[i] == vd->vdev_parent)
 			disk_id = i;
 		/* Stored minus one, so that 2^16 tiles fit in 16 bits */
-		ASSERT(0 < var->vd_children[i]->van_capacity &&
-		    var->vd_children[i]->van_capacity <= VDEV_ANYRAID_MAX_TPD);
-		sizes[i] = var->vd_children[i]->van_capacity - 1;
+		ASSERT(0 < va->vd_children[i]->van_capacity &&
+		    va->vd_children[i]->van_capacity <= VDEV_ANYRAID_MAX_TPD);
+		sizes[i] = va->vd_children[i]->van_capacity - 1;
 	}
 	ASSERT3U(disk_id, <, anyraidvd->vdev_children);
 	nvlist_t *header = fnvlist_alloc();
@@ -1777,17 +2526,18 @@ vdev_anyraid_write_map_sync(vdev_t *vd, zio_t *pio, uint64_t txg,
 	fnvlist_add_uint64(header, VDEV_ANYRAID_HEADER_TXG, txg);
 	fnvlist_add_uint64(header, VDEV_ANYRAID_HEADER_GUID, spa_guid(spa));
 	fnvlist_add_uint64(header, VDEV_ANYRAID_HEADER_TILE_SIZE,
-	    var->vd_tile_size);
+	    va->vd_tile_size);
 	fnvlist_add_uint32(header, VDEV_ANYRAID_HEADER_LENGTH,
 	    written * SPA_MAXBLOCKSIZE + buf_offset);
 	fnvlist_add_uint16_array(header, VDEV_ANYRAID_HEADER_DISK_SIZES, sizes,
 	    anyraidvd->vdev_children);
 	kmem_free(sizes, sizeof (*sizes) * anyraidvd->vdev_children);
 
-	if (var->vd_checkpoint_tile != INT64_MAX) {
+	if (va->vd_checkpoint_tile != INT64_MAX) {
 		fnvlist_add_int64(header, VDEV_ANYRAID_HEADER_CHECKPOINT,
-		    var->vd_checkpoint_tile);
+		    va->vd_checkpoint_tile);
 	}
+	anyraid_header_add_relocate(va, header);
 	size_t packed_size;
 	char *packed = NULL;
 	VERIFY0(nvlist_pack(header, &packed, &packed_size, NV_ENCODE_XDR,
@@ -1809,34 +2559,35 @@ vdev_anyraid_write_map_sync(vdev_t *vd, zio_t *pio, uint64_t txg,
 static uint64_t
 vdev_anyraid_min_attach_size(vdev_t *vd)
 {
-	ASSERT3P(vd->vdev_ops, ==, &vdev_anyraid_ops);
+	ASSERT(vdev_is_anyraid(vd));
 	ASSERT3U(spa_config_held(vd->vdev_spa, SCL_ALL, RW_READER), !=, 0);
-	vdev_anyraid_t *var = vd->vdev_tsd;
-	ASSERT(var->vd_tile_size);
+	vdev_anyraid_t *va = vd->vdev_tsd;
+	ASSERT(va->vd_tile_size);
 	return (VDEV_ANYRAID_TOTAL_MAP_SIZE +
-	    var->vd_tile_size);
+	    va->vd_tile_size);
 }
 
 static uint64_t
 vdev_anyraid_min_asize(vdev_t *pvd, vdev_t *cvd)
 {
-	ASSERT3P(pvd->vdev_ops, ==, &vdev_anyraid_ops);
-	vdev_anyraid_t *var = pvd->vdev_tsd;
-	if (var->vd_tile_size == 0)
+	ASSERT(vdev_is_anyraid(pvd));
+	ASSERT3U(spa_config_held(pvd->vdev_spa, SCL_ALL, RW_READER), !=, 0);
+	vdev_anyraid_t *va = pvd->vdev_tsd;
+	if (va->vd_tile_size == 0)
 		return (VDEV_ANYRAID_TOTAL_MAP_SIZE);
 
-	rw_enter(&var->vd_lock, RW_READER);
+	rw_enter(&va->vd_lock, RW_READER);
 	uint64_t size = VDEV_ANYRAID_TOTAL_MAP_SIZE +
-	    (var->vd_children[cvd->vdev_id]->van_capacity) *
-	    var->vd_tile_size;
-	rw_exit(&var->vd_lock);
+	    (va->vd_children[cvd->vdev_id]->van_capacity) *
+	    va->vd_tile_size;
+	rw_exit(&va->vd_lock);
 	return (size);
 }
 
 void
 vdev_anyraid_expand(vdev_t *tvd, vdev_t *newvd)
 {
-	vdev_anyraid_t *var = tvd->vdev_tsd;
+	vdev_anyraid_t *va = tvd->vdev_tsd;
 	uint64_t old_children = tvd->vdev_children - 1;
 
 	ASSERT3U(spa_config_held(tvd->vdev_spa, SCL_ALL, RW_WRITER), ==,
@@ -1846,32 +2597,31 @@ vdev_anyraid_expand(vdev_t *tvd, vdev_t *newvd)
 	vdev_anyraid_node_t *newchild = kmem_alloc(sizeof (*newchild),
 	    KM_SLEEP);
 	newchild->van_id = newvd->vdev_id;
-	newchild->van_next_offset = 0;
-	uint64_t max_size = VDEV_ANYRAID_MAX_TPD * var->vd_tile_size;
+	anyraid_freelist_create(&newchild->van_freelist, 0);
+	uint64_t max_size = VDEV_ANYRAID_MAX_TPD * va->vd_tile_size;
 	newchild->van_capacity = (MIN(max_size, (newvd->vdev_asize -
-	    VDEV_ANYRAID_TOTAL_MAP_SIZE)) /
-	    var->vd_tile_size);
-	rw_enter(&var->vd_lock, RW_WRITER);
-	memcpy(nc, var->vd_children, old_children * sizeof (*nc));
-	kmem_free(var->vd_children, old_children * sizeof (*nc));
-	var->vd_children = nc;
-	var->vd_children[old_children] = newchild;
-	avl_add(&var->vd_children_tree, newchild);
-	rw_exit(&var->vd_lock);
+	    VDEV_ANYRAID_TOTAL_MAP_SIZE)) / va->vd_tile_size);
+	rw_enter(&va->vd_lock, RW_WRITER);
+	memcpy(nc, va->vd_children, old_children * sizeof (*nc));
+	kmem_free(va->vd_children, old_children * sizeof (*nc));
+	va->vd_children = nc;
+	va->vd_children[old_children] = newchild;
+	avl_add(&va->vd_children_tree, newchild);
+	rw_exit(&va->vd_lock);
 }
 
 boolean_t
 vdev_anyraid_mapped(vdev_t *vd, uint64_t offset, uint64_t txg)
 {
-	vdev_anyraid_t *var = vd->vdev_tsd;
+	vdev_anyraid_t *va = vd->vdev_tsd;
 	anyraid_tile_t search;
-	search.at_tile_id = offset / var->vd_tile_size;
+	search.at_tile_id = offset / (va->vd_tile_size * va->vd_width);
 
-	rw_enter(&var->vd_lock, RW_READER);
-	anyraid_tile_t *tile = avl_find(&var->vd_tile_map, &search, NULL);
+	rw_enter(&va->vd_lock, RW_READER);
+	anyraid_tile_t *tile = avl_find(&va->vd_tile_map, &search, NULL);
 	boolean_t result = tile != NULL && tile->at_synced +
 	    VDEV_ANYRAID_MAP_COPIES <= txg;
-	rw_exit(&var->vd_lock);
+	rw_exit(&va->vd_lock);
 
 	return (result);
 }
@@ -1887,18 +2637,117 @@ static uint64_t
 vdev_anyraid_rebuild_asize(vdev_t *vd, uint64_t start, uint64_t asize,
     uint64_t max_segment)
 {
-	vdev_anyraid_t *var = vd->vdev_tsd;
-	ASSERT3P(vd->vdev_ops, ==, &vdev_anyraid_ops);
+	vdev_anyraid_t *va = vd->vdev_tsd;
+	ASSERT(vdev_is_anyraid(vd));
 
 	uint64_t psize = MIN(P2ROUNDUP(max_segment, 1 << vd->vdev_ashift),
 	    SPA_MAXBLOCKSIZE);
 
-	if (start / var->vd_tile_size !=
-	    (start + psize - 1) / var->vd_tile_size) {
-		psize = P2ROUNDUP(start, var->vd_tile_size) - start;
-	}
+	/* A raidz logical tile need not be a power of two. */
+	uint64_t ltsize = va->vd_tile_size * va->vd_width;
+	if (start / ltsize != (start + psize - 1) / ltsize)
+		psize = (start / ltsize + 1) * ltsize - start;
 
 	return (MIN(asize, vdev_psize_to_asize(vd, psize)));
+}
+
+static uint64_t
+vdev_anyraid_asize(vdev_t *vd, uint64_t psize, uint64_t txg)
+{
+	vdev_anyraid_t *va = vd->vdev_tsd;
+	ASSERT(vdev_is_anyraid(vd));
+	if (va->vd_parity_type == VAP_MIRROR)
+		return (vdev_default_asize(vd, psize, txg));
+
+	uint64_t ashift = vd->vdev_top->vdev_ashift;
+	uint64_t nparity = va->vd_nparity;
+	uint64_t cols = va->vd_width;
+
+	uint64_t asize = ((psize - 1) >> ashift) + 1;
+	asize += nparity * ((asize + cols - nparity - 1) / (cols - nparity));
+	asize = roundup(asize, nparity + 1) << ashift;
+
+#ifdef ZFS_DEBUG
+	uint64_t asize_new = ((psize - 1) >> ashift) + 1;
+	uint64_t ncols_new = cols;
+	asize_new += nparity * ((asize_new + ncols_new - nparity - 1) /
+	    (ncols_new - nparity));
+	asize_new = roundup(asize_new, nparity + 1) << ashift;
+	VERIFY3U(asize_new, <=, asize);
+#endif
+
+	return (asize);
+}
+
+static uint64_t
+vdev_anyraid_psize(vdev_t *vd, uint64_t asize, uint64_t txg)
+{
+	(void) txg;
+	vdev_anyraid_t *va = vd->vdev_tsd;
+	ASSERT(vdev_is_anyraid(vd));
+	ASSERT3U(va->vd_parity_type, ==, VAP_RAIDZ);
+
+	uint64_t ashift = vd->vdev_top->vdev_ashift;
+	uint64_t nparity = va->vd_nparity;
+	uint64_t cols = va->vd_width;
+
+	ASSERT0(asize % (1 << ashift));
+
+	uint64_t psize = (asize >> ashift);
+	/*
+	 * If the roundup to nparity + 1 caused us to spill into a new row, we
+	 * need to ignore that row entirely (since it can't store data or
+	 * parity).
+	 */
+	uint64_t rows = psize / cols;
+	psize = psize - (rows * cols) <= nparity ? rows * cols : psize;
+	/*  Subtract out parity sectors for each row storing data. */
+	psize -= nparity * DIV_ROUND_UP(psize, cols);
+	psize <<= ashift;
+
+	return (psize);
+}
+
+uint64_t
+vdev_anyraid_child_num_tiles(vdev_t *vd, vdev_t *cvd)
+{
+	vdev_anyraid_t *va = vd->vdev_tsd;
+	ASSERT(vdev_is_anyraid(vd));
+
+	uint64_t total = 0;
+	rw_enter(&va->vd_lock, RW_READER);
+	if (cvd != NULL) {
+		vdev_anyraid_node_t *n = va->vd_children[cvd->vdev_id];
+		total = anyraid_freelist_alloc(&n->van_freelist);
+	} else {
+		for (int i = 0; i < vd->vdev_children; i++) {
+			vdev_anyraid_node_t *n = va->vd_children[i];
+			total += anyraid_freelist_alloc(&n->van_freelist);
+		}
+	}
+	rw_exit(&va->vd_lock);
+	return (total);
+}
+
+uint64_t
+vdev_anyraid_child_capacity(vdev_t *vd, vdev_t *cvd)
+{
+	vdev_anyraid_t *va = vd->vdev_tsd;
+	ASSERT(vdev_is_anyraid(vd));
+
+	uint64_t total = 0;
+	rw_enter(&va->vd_lock, RW_READER);
+	if (cvd != NULL) {
+		vdev_anyraid_node_t *n = va->vd_children[cvd->vdev_id];
+		total = n->van_capacity;
+	} else {
+		for (int i = 0; i < vd->vdev_children; i++) {
+			vdev_anyraid_node_t *n = va->vd_children[i];
+			total += n->van_capacity;
+		}
+	}
+	rw_exit(&va->vd_lock);
+	return (total);
 }
 
 uint64_t
@@ -1907,19 +2756,19 @@ vdev_anyraid_count(vdev_t *vd)
 	uint64_t count = 0;
 	for (uint64_t i = 0; i < vd->vdev_children; i++) {
 		vdev_t *cvd = vd->vdev_child[i];
-		if (cvd->vdev_ops == &vdev_anyraid_ops)
+		if (vdev_is_anyraid(cvd))
 			count++;
 	}
 	return (count);
 }
 
-vdev_ops_t vdev_anyraid_ops = {
+vdev_ops_t vdev_anymirror_ops = {
 	.vdev_op_init = vdev_anyraid_init,
 	.vdev_op_fini = vdev_anyraid_fini,
 	.vdev_op_open = vdev_anyraid_open,
 	.vdev_op_close = vdev_anyraid_close,
-	.vdev_op_psize_to_asize = vdev_default_asize,
-	.vdev_op_asize_to_psize = vdev_default_asize,
+	.vdev_op_psize_to_asize = vdev_anyraid_asize,
+	.vdev_op_asize_to_psize = vdev_default_psize,
 	.vdev_op_min_asize = vdev_anyraid_min_asize,
 	.vdev_op_min_attach_size = vdev_anyraid_min_attach_size,
 	.vdev_op_min_alloc = NULL,
@@ -1941,8 +2790,1630 @@ vdev_ops_t vdev_anyraid_ops = {
 	.vdev_op_leaf = B_FALSE			/* not a leaf vdev */
 };
 
+vdev_ops_t vdev_anyraidz_ops = {
+	.vdev_op_init = vdev_anyraid_init,
+	.vdev_op_fini = vdev_anyraid_fini,
+	.vdev_op_open = vdev_anyraid_open,
+	.vdev_op_close = vdev_anyraid_close,
+	.vdev_op_psize_to_asize = vdev_anyraid_asize,
+	.vdev_op_asize_to_psize = vdev_anyraid_psize,
+	.vdev_op_min_asize = vdev_anyraid_min_asize,
+	.vdev_op_min_attach_size = vdev_anyraid_min_attach_size,
+	.vdev_op_min_alloc = NULL,
+	.vdev_op_io_start = vdev_anyraid_io_start,
+	.vdev_op_io_done = vdev_anyraid_io_done,
+	.vdev_op_state_change = vdev_anyraid_state_change,
+	.vdev_op_need_resilver = vdev_anyraid_need_resilver,
+	.vdev_op_hold = NULL,
+	.vdev_op_rele = NULL,
+	.vdev_op_remap = NULL,
+	.vdev_op_xlate = vdev_anyraid_xlate,
+	.vdev_op_rebuild_asize = NULL,
+	.vdev_op_metaslab_init = NULL,
+	.vdev_op_config_generate = vdev_anyraid_config_generate,
+	.vdev_op_nparity = vdev_anyraid_nparity,
+	.vdev_op_ndisks = vdev_anyraid_ndisks,
+	.vdev_op_metaslab_size = vdev_anyraid_metaslab_size,
+	.vdev_op_type = VDEV_TYPE_ANYRAIDZ,	/* name of this vdev type */
+	.vdev_op_leaf = B_FALSE			/* not a leaf vdev */
+};
+
+
+/*
+ * ==========================================================================
+ * TILE MOTION & REBALANCE LOGIC
+ * ==========================================================================
+ */
+
+vdev_anyraid_relocate_t *
+vdev_anyraid_relocate_status(vdev_t *vd)
+{
+	ASSERT(vdev_is_anyraid(vd));
+	vdev_anyraid_t *va = vd->vdev_tsd;
+	return (&va->vd_relocate);
+}
+
+static void
+tasklist_write(spa_t *spa, vdev_anyraid_relocate_t *var, dmu_tx_t *tx)
+{
+	uint64_t obj = var->var_object;
+	objset_t *mos = spa->spa_meta_objset;
+	ASSERT(MUTEX_HELD(&var->var_lock));
+
+	/* Done tasks first, then the ones left; rp_done says where. */
+	size_t total_count = 0, done_count = 0;
+	for (vdev_anyraid_relocate_task_t *t = list_head(&var->var_done_list);
+	    t; t = list_next(&var->var_done_list, t)) {
+		done_count++;
+		total_count++;
+	}
+	for (vdev_anyraid_relocate_task_t *t = list_head(&var->var_list); t;
+	    t = list_next(&var->var_list, t))
+		total_count++;
+
+	const size_t per_chunk = SPA_OLD_MAXBLOCKSIZE /
+	    sizeof (relocate_task_phys_t);
+	relocate_task_phys_t *buf = kmem_alloc(SPA_OLD_MAXBLOCKSIZE, KM_SLEEP);
+	size_t count = 0;
+	uint64_t chunk = 0;
+	list_t *ls[2] = { &var->var_done_list, &var->var_list };
+	for (int i = 0; i < 2; i++) {
+		for (vdev_anyraid_relocate_task_t *t = list_head(ls[i]); t;
+		    t = list_next(ls[i], t)) {
+			relocate_task_phys_t *rtp = buf + count++;
+			rtp->rtp_source_disk = t->vart_source_disk;
+			rtp->rtp_dest_disk = t->vart_dest_disk;
+			rtp->rtp_source_idx = t->vart_source_idx;
+			rtp->rtp_dest_idx = t->vart_dest_idx;
+			rtp->rtp_tile = t->vart_tile;
+			rtp->rtp_task = t->vart_task;
+			rtp->rtp_pad2 = 0;
+			if (count == per_chunk) {
+				dmu_write(mos, obj, chunk *
+				    SPA_OLD_MAXBLOCKSIZE, SPA_OLD_MAXBLOCKSIZE,
+				    buf, tx, DMU_READ_NO_PREFETCH);
+				chunk++;
+				count = 0;
+			}
+		}
+	}
+	if (count != 0) {
+		dmu_write(mos, obj, chunk * SPA_OLD_MAXBLOCKSIZE,
+		    count * sizeof (*buf), buf, tx, DMU_READ_NO_PREFETCH);
+	}
+	kmem_free(buf, SPA_OLD_MAXBLOCKSIZE);
+
+	dmu_buf_t *dbp;
+	VERIFY0(dmu_bonus_hold(mos, obj, FTAG, &dbp));
+	ASSERT3U(dbp->db_size, >=, sizeof (relocate_phys_t));
+	relocate_phys_t *rp = dbp->db_data;
+	dmu_buf_will_dirty(dbp, tx);
+	rp->rp_total = total_count;
+	rp->rp_done = done_count;
+	dmu_buf_rele(dbp, FTAG);
+}
+
+/*
+ * The metaslabs [*startp, *endp) that lie in logical tile 'tile'.  The
+ * metaslab size is capped at the tile size, so none spans two tiles.
+ */
+static void
+anyraid_tile_metaslabs(vdev_t *vd, uint32_t tile, uint64_t *startp,
+    uint64_t *endp)
+{
+	vdev_anyraid_t *va = vd->vdev_tsd;
+	uint64_t ltsize = va->vd_tile_size * va->vd_width;
+
+	*startp = MIN(((uint64_t)tile * ltsize) >> vd->vdev_ms_shift,
+	    vd->vdev_ms_count);
+	*endp = MIN(((uint64_t)(tile + 1) * ltsize) >> vd->vdev_ms_shift,
+	    vd->vdev_ms_count);
+}
+
+/*
+ * Re-enable the metaslabs of a task's tile: once for the copy, and once more
+ * for those disabled when the task was resumed at load.
+ */
+static void
+anyraid_tile_enable(vdev_t *vd, vdev_anyraid_relocate_task_t *vart,
+    uint64_t start, uint64_t end)
+{
+	for (uint64_t i = start; i < end; i++)
+		metaslab_enable(vd->vdev_ms[i], B_FALSE, B_FALSE);
+	if (vart->vart_dis_ms != 0) {
+		for (uint64_t i = start; i < end; i++)
+			metaslab_enable(vd->vdev_ms[i], B_FALSE, B_FALSE);
+		vart->vart_dis_ms = 0;
+	}
+}
+
+/*
+ * The copy of a task's tile stopped part way.  Its metaslabs stay disabled,
+ * as after a resume at load, until the copy is resumed and completes.
+ */
+static void
+anyraid_tile_pause(vdev_t *vd, vdev_anyraid_relocate_task_t *vart,
+    uint64_t start, uint64_t end)
+{
+	if (vart->vart_dis_ms != 0) {
+		for (uint64_t i = start; i < end; i++)
+			metaslab_enable(vd->vdev_ms[i], B_FALSE, B_FALSE);
+	}
+	vart->vart_dis_ms = 1;
+}
+
+static int
+tasklist_read(vdev_t *vd)
+{
+	spa_t *spa = vd->vdev_spa;
+	objset_t *mos = spa->spa_meta_objset;
+	vdev_anyraid_t *va = vd->vdev_tsd;
+	vdev_anyraid_relocate_t *var = &va->vd_relocate;
+	uint64_t *num_tiles;
+	ASSERT3P(spa->spa_anyraid_relocate, ==, var);
+
+	uint64_t object;
+	int error = zap_lookup(mos, DMU_POOL_DIRECTORY_OBJECT,
+	    DMU_POOL_RELOCATE_OBJ, sizeof (uint64_t), 1, &object);
+	if (error == ENOENT) {
+		if (var->var_state != ARS_CONTRACTING)
+			return (ENOENT);
+		goto disable_tail;
+	}
+	if (error != 0)
+		return (error);
+
+	dmu_buf_t *dbp;
+	if ((error = dmu_bonus_hold(mos, object, FTAG, &dbp)) != 0)
+		return (error);
+
+	relocate_phys_t *rpp = dbp->db_data;
+	uint64_t done = rpp->rp_done;
+	uint64_t total = rpp->rp_total;
+	dmu_buf_rele(dbp, FTAG);
+	if (done > total || total > (uint64_t)VDEV_ANYRAID_MAX_TILES *
+	    VDEV_ANYRAID_MAX_DISKS) {
+		zfs_dbgmsg("anyraid vdev %llu: bad relocation task list "
+		    "%llu/%llu", (u_longlong_t)vd->vdev_id,
+		    (u_longlong_t)done, (u_longlong_t)total);
+		return (SET_ERROR(EINVAL));
+	}
+
+	mutex_enter(&var->var_lock);
+	ASSERT0(var->var_object);
+	var->var_object = object;
+	/*
+	 * The task recorded in the map header only carried the progress;
+	 * the task list is read in full here.
+	 */
+	vdev_anyraid_relocate_task_t *old;
+	while ((old = list_remove_head(&var->var_list)) != NULL)
+		kmem_free(old, sizeof (*old));
+	mutex_exit(&var->var_lock);
+
+	const size_t per_chunk = SPA_OLD_MAXBLOCKSIZE /
+	    sizeof (relocate_task_phys_t);
+	relocate_task_phys_t *buf = kmem_alloc(SPA_OLD_MAXBLOCKSIZE, KM_SLEEP);
+	for (uint64_t i = 0; i < total; i++) {
+		size_t idx = i % per_chunk;
+		if (idx == 0) {
+			size_t len = MIN(per_chunk, total - i) *
+			    sizeof (*buf);
+			error = dmu_read(mos, var->var_object,
+			    i * sizeof (*buf), len, buf, DMU_READ_PREFETCH);
+			if (error) {
+				/* The task lists are freed when vd closes. */
+				kmem_free(buf, SPA_OLD_MAXBLOCKSIZE);
+				return (error);
+			}
+		}
+		relocate_task_phys_t *rtp = buf + idx;
+		if (rtp->rtp_source_disk >= vd->vdev_children ||
+		    rtp->rtp_dest_disk >= vd->vdev_children ||
+		    rtp->rtp_source_disk == rtp->rtp_dest_disk ||
+		    rtp->rtp_source_idx >= VDEV_ANYRAID_MAX_TPD ||
+		    rtp->rtp_dest_idx >= VDEV_ANYRAID_MAX_TPD ||
+		    rtp->rtp_tile >= VDEV_ANYRAID_MAX_TILES) {
+			zfs_dbgmsg("anyraid vdev %llu: bad relocation task "
+			    "%llu", (u_longlong_t)vd->vdev_id,
+			    (u_longlong_t)i);
+			kmem_free(buf, SPA_OLD_MAXBLOCKSIZE);
+			return (SET_ERROR(EINVAL));
+		}
+		vdev_anyraid_relocate_task_t *vart =
+		    kmem_zalloc(sizeof (*vart), KM_SLEEP);
+		vart->vart_source_disk = rtp->rtp_source_disk;
+		vart->vart_dest_disk = rtp->rtp_dest_disk;
+		vart->vart_source_idx = rtp->rtp_source_idx;
+		vart->vart_dest_idx = rtp->rtp_dest_idx;
+		vart->vart_tile = rtp->rtp_tile;
+		vart->vart_task = rtp->rtp_task;
+
+		if (i >= done && vart->vart_task <= var->var_task) {
+			/*
+			 * Part of this tile may have been copied already, and
+			 * is accessed at its new location.  Allocate nothing
+			 * in it until the relocation thread has moved it.
+			 */
+			uint64_t start, end;
+			anyraid_tile_metaslabs(vd, vart->vart_tile, &start,
+			    &end);
+			ASSERT(vd->vdev_ms);
+			for (uint64_t m = start; m < end; m++)
+				metaslab_disable_nowait(vd->vdev_ms[m]);
+			vart->vart_dis_ms = 1;
+		}
+
+		/*
+		 * Both the source and the destination stay reserved until
+		 * the scrub after the relocation: one of them is in the map
+		 * already, the other one must not be handed out.
+		 */
+		rw_enter(&va->vd_lock, RW_WRITER);
+		anyraid_freelist_t *af =
+		    &va->vd_children[vart->vart_source_disk]->van_freelist;
+		boolean_t sourcefree = anyraid_freelist_isfree(af,
+		    vart->vart_source_idx);
+		if (sourcefree)
+			anyraid_freelist_remove(af, vart->vart_source_idx);
+
+		af = &va->vd_children[vart->vart_dest_disk]->van_freelist;
+		boolean_t destfree = anyraid_freelist_isfree(af,
+		    vart->vart_dest_idx);
+		if (destfree)
+			anyraid_freelist_remove(af, vart->vart_dest_idx);
+		rw_exit(&va->vd_lock);
+		if (sourcefree == destfree) {
+			zfs_dbgmsg("anyraid vdev %llu: relocation task %llu "
+			    "maps neither or both of its tiles",
+			    (u_longlong_t)vd->vdev_id, (u_longlong_t)i);
+		}
+
+		mutex_enter(&var->var_lock);
+		list_insert_tail(i < done ? &var->var_done_list :
+		    &var->var_list, vart);
+		mutex_exit(&var->var_lock);
+	}
+	kmem_free(buf, SPA_OLD_MAXBLOCKSIZE);
+
+disable_tail:
+	num_tiles = kmem_zalloc(sizeof (*num_tiles) * vd->vdev_children,
+	    KM_SLEEP);
+	rw_enter(&va->vd_lock, RW_READER);
+	for (int c = 0; c < vd->vdev_children; c++) {
+		vdev_anyraid_node_t *van = va->vd_children[c];
+		if (va->vd_contracting_leaf == c) {
+			num_tiles[c] = 0;
+			continue;
+		}
+		num_tiles[c] = van->van_capacity;
+	}
+	uint64_t updated_asize = calculate_asize(vd, num_tiles);
+	rw_exit(&va->vd_lock);
+	kmem_free(num_tiles, vd->vdev_children * sizeof (*num_tiles));
+	var->var_nonalloc = vd->vdev_asize - updated_asize;
+	vdev_update_nonallocating_space(vd, var->var_nonalloc, B_TRUE);
+	if (va->vd_contracting_leaf != -1) {
+		uint64_t start = MIN(vd->vdev_ms_count,
+		    updated_asize >> vd->vdev_ms_shift);
+		uint64_t end = vd->vdev_ms_count;
+		for (uint64_t m = start; m < end; m++) {
+			metaslab_t *ms = vd->vdev_ms[m];
+			metaslab_disable_nowait(ms);
+		}
+	}
+	return (0);
+}
+
+static void
+anyraid_relocate_sync(void *arg, dmu_tx_t *tx)
+{
+	spa_t *spa = arg;
+	int txgoff = dmu_tx_get_txg(tx) & TXG_MASK;
+	vdev_anyraid_relocate_t *var = spa->spa_anyraid_relocate;
+
+	mutex_enter(&var->var_lock);
+	/*
+	 * Ensure there are no i/os to the range that is being committed.
+	 */
+	uint64_t old_offset = var->var_synced_offset;
+	uint64_t old_task = var->var_synced_task;
+
+	ASSERT3U(var->var_task_pertxg[txgoff], >=, old_task);
+	ASSERT(var->var_task_pertxg[txgoff] > old_task ||
+	    var->var_offset_pertxg[txgoff] >= old_offset);
+
+	/*
+	 * Never record progress past a copy that failed.  Offsets are only
+	 * comparable within one task.
+	 */
+	uint64_t new_offset = var->var_offset_pertxg[txgoff];
+	uint64_t new_task = var->var_task_pertxg[txgoff];
+	if (var->var_failed_task < new_task) {
+		new_task = var->var_failed_task;
+		new_offset = var->var_failed_offset;
+	} else if (var->var_failed_task == new_task) {
+		new_offset = MIN(new_offset, var->var_failed_offset);
+	}
+
+	var->var_synced_offset = new_offset;
+	var->var_synced_task = new_task;
+	var->var_offset_pertxg[txgoff] = 0;
+	var->var_task_pertxg[txgoff] = 0;
+	var->var_bytes_copied += var->var_bytes_copied_pertxg[txgoff];
+	var->var_bytes_copied_pertxg[txgoff] = 0;
+
+	tasklist_write(spa, var, tx);
+	mutex_exit(&var->var_lock);
+}
+
+static void
+anyraid_scrub_done(spa_t *spa, dmu_tx_t *tx, void *arg)
+{
+	struct anyraid_done_arg *ada = arg;
+	vdev_anyraid_t *va = ada->vd->vdev_tsd;
+	vdev_anyraid_relocate_t *var = &va->vd_relocate;
+	rw_enter(&va->vd_lock, RW_WRITER);
+	boolean_t noop = (list_head(&var->var_done_list) == NULL);
+	for (vdev_anyraid_relocate_task_t *task =
+	    list_head(&var->var_done_list); task;
+	    task = list_head(&var->var_done_list)) {
+		anyraid_freelist_add(
+		    &va->vd_children[task->vart_source_disk]->van_freelist,
+		    task->vart_source_idx);
+		list_remove(&var->var_done_list, task);
+		kmem_free(task, sizeof (*task));
+	}
+	/*
+	 * Usually there aren't any tasks left in the list, but this can happen
+	 * if we finish our relocate in just the right way, and then export the
+	 * pool and reimport during the scrub.
+	 */
+	for (vdev_anyraid_relocate_task_t *task =
+	    list_head(&var->var_list); task;
+	    task = list_head(&var->var_list)) {
+		anyraid_freelist_add(
+		    &va->vd_children[task->vart_source_disk]->van_freelist,
+		    task->vart_source_idx);
+		list_remove(&var->var_list, task);
+		kmem_free(task, sizeof (*task));
+	}
+
+	objset_t *mos = spa->spa_meta_objset;
+
+	uint64_t object;
+	int res = zap_lookup(mos, DMU_POOL_DIRECTORY_OBJECT,
+	    DMU_POOL_RELOCATE_OBJ, sizeof (uint64_t), 1, &object);
+	if (res == 0) {
+		ASSERT3U(object, ==, var->var_object);
+		VERIFY0(dmu_object_free(mos, var->var_object, tx));
+		VERIFY0(zap_remove(mos, DMU_POOL_DIRECTORY_OBJECT,
+		    DMU_POOL_RELOCATE_OBJ, tx));
+	} else {
+		ASSERT(noop);
+	}
+
+	boolean_t contracting = va->vd_contracting_leaf != -1;
+	if (!contracting) {
+		spa_feature_decr(spa, SPA_FEATURE_ANYRAID_RELOCATE, tx);
+		vdev_update_nonallocating_space(ada->vd, var->var_nonalloc,
+		    B_FALSE);
+		var->var_state = ARS_FINISHED;
+		var->var_synced_offset = var->var_offset = 0;
+		var->var_synced_task = var->var_task = 0;
+	} else {
+		spa_async_request(spa, SPA_ASYNC_CONTRACTION_DONE);
+		va->vd_relocate.var_state = ARS_CONTRACTING;
+	}
+
+	rw_exit(&va->vd_lock);
+
+	spa_config_enter(spa, SCL_STATE_ALL, FTAG, RW_WRITER);
+	if (!contracting) {
+		ada->vd->vdev_expanding = B_TRUE;
+		vdev_reopen(ada->vd);
+		ada->vd->vdev_spa->spa_anyraid_relocate = NULL;
+	}
+
+	spa->spa_ccw_fail_time = 0;
+	spa_async_request(spa, SPA_ASYNC_CONFIG_UPDATE);
+	spa_config_exit(spa, SCL_STATE_ALL, FTAG);
+	vdev_config_dirty(ada->vd);
+	kmem_free(ada, sizeof (*ada));
+}
+
+static void
+anyraid_relocate_complete_sync(void *arg, dmu_tx_t *tx)
+{
+	spa_t *spa = arg;
+	vdev_anyraid_relocate_t *var = spa->spa_anyraid_relocate;
+	vdev_t *vd = vdev_lookup_top(spa, var->var_vd);
+	vdev_anyraid_t *va = vd->vdev_tsd;
+
+	for (int i = 0; i < TXG_SIZE; i++) {
+		VERIFY0(var->var_offset_pertxg[i]);
+	}
+
+	rw_enter(&va->vd_lock, RW_WRITER);
+	/*
+	 * will get written (based on vd_expand_txgs). TODO
+	 */
+	vdev_config_dirty(vd);
+
+	var->var_end_time = gethrestime_sec();
+
+	spa_history_log_internal(spa, "anyraid relocate completed",  tx,
+	    "%s vdev %llu", spa_name(spa),
+	    (unsigned long long)vd->vdev_id);
+
+	rw_exit(&va->vd_lock);
+
+	spa_async_request(spa, SPA_ASYNC_INITIALIZE_RESTART);
+	spa_async_request(spa, SPA_ASYNC_TRIM_RESTART);
+	spa_async_request(spa, SPA_ASYNC_AUTOTRIM_RESTART);
+
+	spa_notify_waiters(spa);
+
+	var->var_state = ARS_SCRUBBING;
+	/*
+	 * While we're in syncing context take the opportunity to
+	 * setup a scrub. All the data has been sucessfully copied
+	 * but we have not validated any checksums.
+	 */
+	struct anyraid_done_arg *ada = kmem_alloc(sizeof (*ada), KM_SLEEP);
+	ada->vd = vd;
+	setup_sync_arg_t setup_sync_arg = {
+		.func = POOL_SCAN_SCRUB,
+		.txgstart = 0,
+		.txgend = 0,
+		.done = anyraid_scrub_done,
+		.done_arg = ada,
+	};
+	if (zfs_scrub_after_relocate &&
+	    dsl_scan_setup_check(&setup_sync_arg.func, tx) == 0 &&
+	    list_head(&var->var_done_list) != NULL) {
+		dsl_scan_setup_sync(&setup_sync_arg, tx);
+	} else {
+		anyraid_scrub_done(spa, tx, ada);
+	}
+}
+
+dsl_scan_done_func_t *
+anyraid_setup_scan_done(spa_t *spa, uint64_t vd_id, void **arg)
+{
+	struct anyraid_done_arg *ada = kmem_alloc(sizeof (*ada), KM_SLEEP);
+
+	spa_config_enter(spa, SCL_STATE, FTAG, RW_READER);
+	ada->vd = vdev_lookup_top(spa, vd_id);
+	spa_config_exit(spa, SCL_STATE, FTAG);
+	*arg = ada;
+	return (anyraid_scrub_done);
+}
+
+
+struct rebal_node {
+	avl_node_t node1;
+	avl_node_t node2;
+	int cvd;
+	int free; // number of free tiles
+	int alloc; // number of allocated tiles
+	int64_t *arr;
+};
+
+static int
+rebal_cmp_free(const void *a, const void *b)
+{
+	const struct rebal_node *ra = a;
+	const struct rebal_node *rb = b;
+	int cmp = TREE_CMP(ra->free, rb->free);
+	if (likely(cmp != 0))
+		return (cmp);
+	return (TREE_CMP(rb->cvd, ra->cvd));
+}
+
+static int
+rebal_cmp_alloc(const void *a, const void *b)
+{
+	const struct rebal_node *ra = a;
+	const struct rebal_node *rb = b;
+	int cmp = TREE_CMP(ra->alloc, rb->alloc);
+	if (likely(cmp != 0))
+		return (cmp);
+	return (TREE_CMP(rb->cvd, ra->cvd));
+}
+
+static void
+populate_child_array(vdev_anyraid_t *va, int child, int64_t *arr, uint32_t cap)
+{
+	for (anyraid_tile_t *tile = avl_first(&va->vd_tile_map);
+	    tile; tile = AVL_NEXT(&va->vd_tile_map, tile)) {
+		for (anyraid_tile_node_t *atn = list_head(&tile->at_list);
+		    atn; atn = list_next(&tile->at_list, atn)) {
+			if (atn->atn_disk == child) {
+				ASSERT3U(atn->atn_tile_idx, <, cap);
+				arr[atn->atn_tile_idx] = tile->at_tile_id;
+			}
+		}
+	}
+}
+
+/*
+ * Start a new relocation from a clean slate.
+ */
+static void
+anyraid_relocate_reset(vdev_anyraid_relocate_t *var)
+{
+	ASSERT(list_is_empty(&var->var_list));
+	ASSERT(list_is_empty(&var->var_done_list));
+	var->var_offset = 0;
+	var->var_task = 0;
+	var->var_synced_offset = 0;
+	var->var_synced_task = 0;
+	var->var_failed_offset = UINT64_MAX;
+	var->var_failed_task = UINT64_MAX;
+	var->var_bytes_copied = 0;
+	var->var_outstanding_bytes = 0;
+	var->var_end_time = 0;
+	var->var_waiting_for_resilver = B_FALSE;
+	var->var_object = 0;
+	for (int i = 0; i < TXG_SIZE; i++) {
+		var->var_offset_pertxg[i] = 0;
+		var->var_task_pertxg[i] = 0;
+		var->var_bytes_copied_pertxg[i] = 0;
+	}
+}
+
+static void
+create_reloc_task(vdev_anyraid_t *va, struct rebal_node *donor, uint16_t offset,
+    struct rebal_node *receiver, uint32_t *tid)
+{
+	vdev_anyraid_node_t *rvan = va->vd_children[receiver->cvd];
+	vdev_anyraid_relocate_task_t *task =
+	    kmem_zalloc(sizeof (*task), KM_SLEEP);
+	task->vart_source_disk = (uint8_t)donor->cvd;
+	task->vart_dest_disk = (uint8_t)receiver->cvd;
+	task->vart_source_idx = offset;
+	ASSERT(rvan->van_capacity -
+	    anyraid_freelist_alloc(&rvan->van_freelist));
+	task->vart_dest_idx = anyraid_freelist_pop(
+	    &rvan->van_freelist);
+	ASSERT3U(task->vart_dest_idx, <, rvan->van_capacity);
+	task->vart_tile = donor->arr[offset];
+	task->vart_task = (*tid)++;
+	list_insert_tail(&va->vd_relocate.var_list, task);
+	receiver->arr[task->vart_dest_idx] = donor->arr[offset];
+	donor->arr[offset] = -1LL;
+}
+
+static boolean_t
+reloc_try_move_one(vdev_anyraid_t *va, struct rebal_node *donor,
+    uint16_t offset, struct rebal_node *receiver, uint32_t *tid)
+{
+	vdev_anyraid_node_t *rvan = va->vd_children[receiver->cvd];
+
+	boolean_t found = B_FALSE;
+	for (int j = 0; j < rvan->van_freelist.af_next_off;
+	    j++) {
+		/*
+		 * cause the total number of allocatable tiles to drop;
+		 * if so, we have to skip it.
+		 */
+		if (donor->arr[offset] == receiver->arr[j]) {
+			found = B_TRUE;
+			break;
+		}
+	}
+	if (found)
+		return (B_FALSE);
+
+	create_reloc_task(va, donor, offset, receiver, tid);
+	return (B_TRUE);
+}
+
+static boolean_t
+rebal_try_move(vdev_anyraid_t *va, struct rebal_node *donor,
+    struct rebal_node *receiver, uint32_t *tid)
+{
+	vdev_anyraid_node_t *dvan = va->vd_children[donor->cvd];
+
+	for (int i = 0; i < dvan->van_freelist.af_next_off; i++) {
+		ASSERT3U(dvan->van_freelist.af_next_off, <=,
+		    dvan->van_capacity);
+		if (donor->arr[i] == -1LL)
+			continue;
+		if (reloc_try_move_one(va, donor, i, receiver, tid))
+			return (B_TRUE);
+	}
+	return (B_FALSE);
+}
+
+void
+vdev_anyraid_setup_rebalance(vdev_t *vd, dmu_tx_t *tx)
+{
+	(void) tx;
+	ASSERT(vdev_is_anyraid(vd));
+	vdev_anyraid_t *va = vd->vdev_tsd;
+
+	vdev_config_dirty(vd);
+
+	vdev_anyraid_relocate_t *var = &va->vd_relocate;
+	anyraid_relocate_reset(var);
+	var->var_start_time = gethrestime_sec();
+	var->var_state = ARS_SCANNING;
+	var->var_vd = vd->vdev_id;
+	/* Active until anyraid_scrub_done(); stock code must not import. */
+	spa_feature_incr(vd->vdev_spa, SPA_FEATURE_ANYRAID_RELOCATE, tx);
+
+	mutex_enter(&var->var_lock);
+	vd->vdev_spa->spa_anyraid_relocate = var;
+
+	rw_enter(&va->vd_lock, RW_WRITER);
+	avl_tree_t ft;
+	avl_create(&ft, rebal_cmp_free, sizeof (struct rebal_node),
+	    offsetof(struct rebal_node, node1));
+	avl_tree_t at;
+	avl_create(&at, rebal_cmp_alloc, sizeof (struct rebal_node),
+	    offsetof(struct rebal_node, node2));
+
+	uint64_t *num_tiles = kmem_zalloc(vd->vdev_children *
+	    sizeof (*num_tiles), KM_SLEEP);
+	for (int c = 0; c < vd->vdev_children; c++)
+		num_tiles[c] = va->vd_children[c]->van_capacity;
+
+	for (int i = 0; i < vd->vdev_children; i++) {
+		struct rebal_node *rn = kmem_zalloc(sizeof (*rn), KM_SLEEP);
+		rn->cvd = i;
+		vdev_anyraid_node_t *n = va->vd_children[i];
+		uint32_t cap = n->van_capacity;
+		rn->alloc = anyraid_freelist_alloc(&n->van_freelist);
+		rn->free = cap - rn->alloc;
+		rn->arr = kmem_alloc(sizeof (*rn->arr) * cap, KM_SLEEP);
+		memset(rn->arr, -1, sizeof (*rn->arr) * cap);
+		populate_child_array(va, i, rn->arr, cap);
+		avl_add(&ft, rn);
+		avl_add(&at, rn);
+	}
+	uint32_t tid = 0;
+	for (;;) {
+		struct rebal_node *donor = avl_last(&at);
+		boolean_t moved = B_FALSE;
+		while (donor && donor->alloc > 0) {
+			struct rebal_node *prev_donor = AVL_PREV(&at, donor);
+			struct rebal_node *receiver = avl_last(&ft);
+			while (receiver && receiver->free > 0) {
+				struct rebal_node *prev_rec =
+				    AVL_PREV(&ft, receiver);
+				if (receiver->free <= donor->free + 1)
+					break;
+				moved = rebal_try_move(va,
+				    donor, receiver, &tid);
+				if (!moved) {
+					receiver = prev_rec;
+					continue;
+				}
+				avl_remove(&ft, receiver);
+				avl_remove(&at, receiver);
+				receiver->free--;
+				receiver->alloc++;
+				avl_add(&ft, receiver);
+				avl_add(&at, receiver);
+				num_tiles[receiver->cvd]--;
+				break;
+			}
+			if (moved)
+				break;
+			donor = prev_donor;
+		}
+		if (donor == NULL || donor->alloc == 0)
+			break;
+	}
+
+	/*
+	 * It's already balanced; clean up the state and report success
+	 * immediately.
+	 */
+	if (tid == 0) {
+		rw_exit(&va->vd_lock);
+		kmem_free(num_tiles, vd->vdev_children * sizeof (*num_tiles));
+
+		struct rebal_node *node;
+		void *cookie = NULL;
+		while ((node = avl_destroy_nodes(&ft, &cookie)) != NULL)
+			;
+		avl_destroy(&ft);
+		cookie = NULL;
+		while ((node = avl_destroy_nodes(&at, &cookie)) != NULL) {
+			kmem_free(node->arr, sizeof (*node->arr) *
+			    (node->free + node->alloc));
+			kmem_free(node, sizeof (*node));
+		}
+		avl_destroy(&at);
+
+		var->var_nonalloc = 0;
+		var->var_state = ARS_FINISHED;
+		mutex_exit(&var->var_lock);
+		anyraid_relocate_complete_sync(vd->vdev_spa, tx);
+		return;
+	}
+
+	uint64_t updated_asize = calculate_asize(vd, num_tiles);
+	rw_exit(&va->vd_lock);
+	kmem_free(num_tiles, vd->vdev_children * sizeof (*num_tiles));
+	ASSERT3U(vd->vdev_asize, >=, updated_asize);
+	var->var_nonalloc = vd->vdev_asize - updated_asize;
+	vdev_update_nonallocating_space(vd, var->var_nonalloc, B_TRUE);
+
+	objset_t *mos = vd->vdev_spa->spa_meta_objset;
+	var->var_object = dmu_object_alloc(mos, DMU_OTN_UINT32_METADATA,
+	    SPA_OLD_MAXBLOCKSIZE, DMU_OTN_UINT64_METADATA,
+	    sizeof (relocate_phys_t), tx);
+	VERIFY0(zap_add(mos, DMU_POOL_DIRECTORY_OBJECT, DMU_POOL_RELOCATE_OBJ,
+	    sizeof (uint64_t), 1, &var->var_object, tx));
+
+	tasklist_write(vd->vdev_spa, var, tx);
+	mutex_exit(&var->var_lock);
+
+	struct rebal_node *node;
+	void *cookie = NULL;
+	while ((node = avl_destroy_nodes(&ft, &cookie)) != NULL)
+		;
+	avl_destroy(&ft);
+	cookie = NULL;
+	while ((node = avl_destroy_nodes(&at, &cookie)) != NULL) {
+		kmem_free(node->arr, sizeof (*node->arr) *
+		    (node->free + node->alloc));
+		kmem_free(node, sizeof (*node));
+	}
+	avl_destroy(&at);
+	zthr_wakeup(vd->vdev_spa->spa_anyraid_relocate_zthr);
+}
+
+static boolean_t
+spa_anyraid_relocate_thread_check(void *arg, zthr_t *zthr)
+{
+	(void) zthr;
+	spa_t *spa = arg;
+	vdev_anyraid_relocate_t *var = spa->spa_anyraid_relocate;
+
+	return (var != NULL && var->var_state < ARS_SCRUBBING &&
+	    !var->var_waiting_for_resilver);
+}
+
+/*
+ * Record the earliest failed copy, by task and then by offset within it.
+ */
+static void
+anyraid_relocate_failed(vdev_anyraid_relocate_t *var, anyraid_move_arg_t *ama)
+{
+	ASSERT(MUTEX_HELD(&var->var_lock));
+	if (ama->ama_tid < var->var_failed_task) {
+		var->var_failed_task = ama->ama_tid;
+		var->var_failed_offset = ama->ama_lr->lr_offset;
+	} else if (ama->ama_tid == var->var_failed_task) {
+		var->var_failed_offset = MIN(var->var_failed_offset,
+		    ama->ama_lr->lr_offset);
+	}
+}
+
+/*
+ * Write of the new location on one child is done.  Once all of them are done
+ * we can unlock and free everything.
+ */
+static void
+anyraid_relocate_write_done(zio_t *zio)
+{
+	anyraid_move_arg_t *ama = zio->io_private;
+	vdev_anyraid_relocate_t *var = ama->ama_var;
+
+	abd_free(zio->io_abd);
+
+	mutex_enter(&var->var_lock);
+	if (zio->io_error != 0) {
+		/* Force a relocate pause on errors */
+		anyraid_relocate_failed(var, ama);
+	}
+	ASSERT3U(var->var_outstanding_bytes, >=, zio->io_size);
+	var->var_outstanding_bytes -= zio->io_size;
+	if (ama->ama_tid < var->var_failed_task ||
+	    (ama->ama_tid == var->var_failed_task &&
+	    ama->ama_lr->lr_offset + ama->ama_lr->lr_length <=
+	    var->var_failed_offset)) {
+		var->var_bytes_copied_pertxg[ama->ama_txg & TXG_MASK] +=
+		    zio->io_size;
+	}
+	cv_signal(&var->var_cv);
+	mutex_exit(&var->var_lock);
+
+	spa_config_exit(zio->io_spa, SCL_STATE, zio->io_spa);
+	zfs_rangelock_exit(ama->ama_lr);
+	kmem_free(ama, sizeof (*ama));
+}
+
+/*
+ * Read of the old location on one child is done.  Once all of them are done
+ * writes should have all the data and we can issue them.
+ */
+static void
+anyraid_relocate_read_done(zio_t *zio)
+{
+	anyraid_move_arg_t *ama = zio->io_private;
+	vdev_anyraid_relocate_t *var = ama->ama_var;
+
+	/*
+	 * If the read failed, or if it was done on a vdev that is not fully
+	 * healthy (e.g. a child that has a resilver in progress), we may not
+	 * have the correct data.  Note that it's OK if the write proceeds.
+	 * It may write garbage but the location is otherwise unused and we
+	 * will retry later due to vre_failed_offset.
+	 */
+	if (zio->io_error != 0 || !vdev_dtl_empty(zio->io_vd, DTL_MISSING)) {
+		zfs_dbgmsg("relocate read failed off=%llu size=%llu txg=%llu "
+		    "err=%u partial_dtl_empty=%u missing_dtl_empty=%u",
+		    (long long)ama->ama_lr->lr_offset,
+		    (long long)ama->ama_lr->lr_length,
+		    (long long)ama->ama_txg,
+		    zio->io_error,
+		    vdev_dtl_empty(zio->io_vd, DTL_PARTIAL),
+		    vdev_dtl_empty(zio->io_vd, DTL_MISSING));
+		mutex_enter(&var->var_lock);
+		/* Force a relocate pause on errors */
+		anyraid_relocate_failed(var, ama);
+		mutex_exit(&var->var_lock);
+	}
+	zio_nowait(ama->ama_zio);
+}
+
+static void
+anyraid_relocate_record_progress(vdev_anyraid_relocate_t *var,
+    uint64_t offset, uint64_t task, dmu_tx_t *tx)
+{
+	int txgoff = dmu_tx_get_txg(tx) & TXG_MASK;
+	spa_t *spa = dmu_tx_pool(tx)->dp_spa;
+
+	if (offset == 0)
+		return;
+
+	mutex_enter(&var->var_lock);
+	var->var_offset = offset;
+
+	if (var->var_offset_pertxg[txgoff] == 0) {
+		dsl_sync_task_nowait(dmu_tx_pool(tx), anyraid_relocate_sync,
+		    spa, tx);
+	}
+	var->var_offset_pertxg[txgoff] = offset;
+	var->var_task_pertxg[txgoff] = task;
+	mutex_exit(&var->var_lock);
+}
+
+static boolean_t
+anyraid_relocate_impl(vdev_t *vd, vdev_anyraid_relocate_t *var,
+    zfs_range_tree_t *rt, dmu_tx_t *tx)
+{
+	spa_t *spa = vd->vdev_spa;
+	uint_t ashift = vd->vdev_top->vdev_ashift;
+	vdev_anyraid_relocate_task_t *vart = list_head(&var->var_list);
+	vdev_anyraid_t *va = vd->vdev_tsd;
+
+	zfs_range_seg_t *rs = zfs_range_tree_first(rt);
+	ASSERT(rs);
+	uint64_t offset = zfs_rs_get_start(rs, rt);
+	ASSERT(IS_P2ALIGNED(offset, 1 << ashift));
+	uint64_t size = zfs_rs_get_end(rs, rt) - offset;
+	ASSERT3U(size, >=, 1 << ashift);
+	ASSERT(IS_P2ALIGNED(size, 1 << ashift));
+
+	size = MIN(size, anyraid_relocate_max_move_bytes);
+	size = MAX(size, 1 << ashift);
+
+	zfs_range_tree_remove(rt, offset, size);
+
+	/* offset is on the source child; see anyraid_column_range(). */
+	uint64_t col_base = VDEV_ANYRAID_START_OFFSET +
+	    (uint64_t)vart->vart_source_idx * va->vd_tile_size;
+	ASSERT3U(offset, >=, col_base);
+	ASSERT3U(offset + size, <=, col_base + va->vd_tile_size);
+	uint64_t key = (uint64_t)vart->vart_tile * va->vd_tile_size +
+	    (offset - col_base);
+
+	anyraid_move_arg_t *ama = kmem_zalloc(sizeof (*ama), KM_SLEEP);
+	ama->ama_var = var;
+	ama->ama_lr = zfs_rangelock_enter(&va->vd_rangelock,
+	    key, size, RL_WRITER);
+	ama->ama_txg = dmu_tx_get_txg(tx);
+	ama->ama_size = size;
+	ama->ama_tid = vart->vart_task;
+
+	anyraid_relocate_record_progress(var, key + size, vart->vart_task,
+	    tx);
+
+	/*
+	 * SCL_STATE will be released when the read and write are done,
+	 * by anyraid_relocate_write_done().
+	 */
+	spa_config_enter(spa, SCL_STATE, spa, RW_READER);
+
+	mutex_enter(&var->var_lock);
+	var->var_outstanding_bytes += size;
+	mutex_exit(&var->var_lock);
+
+	/* Allocate ABD and ZIO for each child we write. */
+	int txgoff = dmu_tx_get_txg(tx) & TXG_MASK;
+	zio_t *pio = spa->spa_txg_zio[txgoff];
+	abd_t *abd = abd_alloc_for_io(size, B_FALSE);
+	vdev_t *dest_vd = vd->vdev_child[vart->vart_dest_disk];
+	uint64_t dest_off = VDEV_ANYRAID_START_OFFSET +
+	    (uint64_t)vart->vart_dest_idx * va->vd_tile_size +
+	    (offset - col_base);
+	ama->ama_zio = zio_vdev_child_io(pio, NULL,
+	    dest_vd, dest_off, abd, size,
+	    ZIO_TYPE_WRITE, ZIO_PRIORITY_REMOVAL,
+	    ZIO_FLAG_CANFAIL, anyraid_relocate_write_done, ama);
+
+	zio_nowait(zio_vdev_child_io(pio, NULL,
+	    vd->vdev_child[vart->vart_source_disk],
+	    offset, abd, size, ZIO_TYPE_READ, ZIO_PRIORITY_REMOVAL,
+	    ZIO_FLAG_CANFAIL, anyraid_relocate_read_done, ama));
+	return (zfs_range_tree_numsegs(rt) == 0);
+}
+
+struct physify_arg {
+	zfs_range_tree_t *rt;
+	vdev_t *vd;
+};
+
+static void
+anyraid_rt_physify(void *arg, uint64_t start, uint64_t size)
+{
+	struct physify_arg *pa = (struct physify_arg *)arg;
+	zfs_range_tree_t *rt = pa->rt;
+	vdev_t *vd = pa->vd;
+	ASSERT3U(size, >, 0);
+
+	zfs_range_seg64_t logical, physical, remain;
+	logical.rs_start = start;
+	logical.rs_end = start + size;
+	vdev_xlate(vd, &logical, &physical, &remain);
+	ASSERT3U(remain.rs_end, ==, remain.rs_start);
+	/*
+	 * This can happen if the tile has actually already been moved,
+	 * but the synced state hasn't caught up.
+	 */
+	if (physical.rs_end == physical.rs_start)
+		return;
+	ASSERT(physical.rs_end - physical.rs_start);
+	zfs_range_tree_add(rt, physical.rs_start,
+	    physical.rs_end - physical.rs_start);
+}
+
+static vdev_t *
+process_one_metaslab(spa_t *spa, metaslab_t *msp, vdev_t *pvd,
+    vdev_anyraid_t *va, vdev_anyraid_relocate_task_t *vart, zthr_t *zthr)
+{
+	vdev_anyraid_relocate_t *var = spa->spa_anyraid_relocate;
+	vdev_t *source_vd = pvd->vdev_child[vart->vart_source_disk];
+	mutex_enter(&msp->ms_lock);
+
+	/*
+	 * The metaslab may be newly created (for the expanded space), in which
+	 * case its trees won't exist yet, so we need to bail out early.
+	 */
+	if (msp->ms_new) {
+		mutex_exit(&msp->ms_lock);
+		return (pvd);
+	}
+
+	VERIFY0(metaslab_load(msp));
+
+	/*
+	 * We want to copy everything except the free (allocatable) space.
+	 * Note that there may be a little bit more free space (e.g. in
+	 * ms_defer), and it's fine to copy that too.
+	 */
+	uint64_t shift, start;
+	zfs_range_seg_type_t type = metaslab_calculate_range_tree_type(pvd,
+	    msp, &start, &shift);
+	zfs_range_tree_t *rt = zfs_range_tree_create_flags(NULL, type, NULL,
+	    start, shift, ZFS_RT_F_DYN_NAME, metaslab_rt_name(msp->ms_group,
+	    msp, "spa_anyraid_relocate_thread:rt"));
+	zfs_range_tree_add(rt, msp->ms_start, msp->ms_size);
+	zfs_range_tree_walk(msp->ms_allocatable, zfs_range_tree_remove, rt);
+	mutex_exit(&msp->ms_lock);
+
+	/*
+	 * Now we need to convert the logical offsets of the metaslab into the
+	 * physical offsets on disk. We also skip any extents that don't map to
+	 * to the source tile.
+	 */
+	zfs_range_tree_t *phys = zfs_range_tree_create_flags(NULL,
+	    ZFS_RANGE_SEG64, NULL, 0, pvd->vdev_ashift, ZFS_RT_F_DYN_NAME,
+	    metaslab_rt_name(msp->ms_group, msp,
+	    "spa_anyraid_relocate_thread2:rt"));
+	struct physify_arg pa;
+	pa.rt = phys;
+	pa.vd = source_vd;
+	zfs_range_tree_walk(rt, anyraid_rt_physify, &pa);
+	zfs_range_tree_vacate(rt, NULL, NULL);
+	zfs_range_tree_destroy(rt);
+
+	/*
+	 * When we are resuming from a paused relocate (i.e.
+	 * when importing a pool with a relocate in progress),
+	 * discard any state that we have already processed.
+	 */
+	if (var->var_task != UINT64_MAX && vart->vart_task < var->var_task) {
+		zfs_range_tree_vacate(phys, NULL, NULL);
+	} else if (vart->vart_task == var->var_task &&
+	    var->var_offset != UINT64_MAX) {
+		uint64_t tbase = (uint64_t)vart->vart_tile * va->vd_tile_size;
+		uint64_t done = var->var_offset > tbase ?
+		    MIN(var->var_offset - tbase, va->vd_tile_size) : 0;
+		zfs_range_tree_clear(phys, 0, VDEV_ANYRAID_START_OFFSET +
+		    (uint64_t)vart->vart_source_idx * va->vd_tile_size + done);
+	}
+
+	while (!zthr_iscancelled(zthr) && !zfs_range_tree_is_empty(phys) &&
+	    var->var_failed_offset == UINT64_MAX) {
+		/*
+		 * We need to periodically drop the config lock so that writers
+		 * can get in.  Additionally, we can't wait for a txg to sync
+		 * while holding a config lock (since a waiting writer could
+		 * cause a 3-way deadlock with the sync thread, which also gets
+		 * a config lock for reader).  So we can't hold the config lock
+		 * while calling dmu_tx_assign().
+		 */
+		spa_config_exit(spa, SCL_CONFIG, FTAG);
+		rw_exit(&va->vd_lock);
+
+		/*
+		 * If requested, pause the reflow when the amount specified by
+		 * anyraid_relocate_max_bytes_pause is reached.
+		 *
+		 * This pause is only used during testing or debugging.
+		 */
+		while (anyraid_relocate_max_bytes_pause != 0 &&
+		    anyraid_relocate_max_bytes_pause <= var->var_bytes_copied &&
+		    !zthr_iscancelled(zthr)) {
+			delay(hz);
+		}
+
+		mutex_enter(&var->var_lock);
+		while (var->var_outstanding_bytes >
+		    anyraid_relocate_max_move_bytes) {
+			cv_wait(&var->var_cv, &var->var_lock);
+		}
+		mutex_exit(&var->var_lock);
+
+		dmu_tx_t *tx = dmu_tx_create_dd(spa_get_dsl(spa)->dp_mos_dir);
+
+		VERIFY0(dmu_tx_assign(tx, DMU_TX_WAIT | DMU_TX_SUSPEND));
+		uint64_t txg = dmu_tx_get_txg(tx);
+
+		/*
+		 * Reacquire the vdev_config lock. Theoretically, the vdev_t
+		 * that we're working on may have changed.
+		 */
+		rw_enter(&va->vd_lock, RW_READER);
+		spa_config_enter(spa, SCL_CONFIG, FTAG, RW_READER);
+		pvd = vdev_lookup_top(spa, var->var_vd);
+
+		boolean_t needsync = anyraid_relocate_impl(pvd, var, phys, tx);
+
+		dmu_tx_commit(tx);
+
+		if (needsync) {
+			spa_config_exit(spa, SCL_CONFIG, FTAG);
+			rw_exit(&va->vd_lock);
+			txg_wait_synced(spa->spa_dsl_pool, txg);
+			rw_enter(&va->vd_lock, RW_READER);
+			spa_config_enter(spa, SCL_CONFIG, FTAG,
+			    RW_READER);
+		}
+	}
+
+	spa_config_exit(spa, SCL_CONFIG, FTAG);
+
+	zfs_range_tree_vacate(phys, NULL, NULL);
+	zfs_range_tree_destroy(phys);
+
+	spa_config_enter(spa, SCL_CONFIG, FTAG, RW_READER);
+	return (vdev_lookup_top(spa, var->var_vd));
+}
+
+/*
+ * AnyRAID relocate background thread
+ */
+static void
+spa_anyraid_relocate_thread(void *arg, zthr_t *zthr)
+{
+	spa_t *spa = arg;
+	vdev_anyraid_relocate_t *var = spa->spa_anyraid_relocate;
+	ASSERT(var);
+	spa_config_enter(spa, SCL_CONFIG, FTAG, RW_READER);
+	vdev_t *pvd = vdev_lookup_top(spa, var->var_vd);
+	vdev_anyraid_t *va = pvd->vdev_tsd;
+
+	mutex_enter(&var->var_lock);
+	/* Iterate over all the tasks */
+	for (vdev_anyraid_relocate_task_t *vart =
+	    list_head(&var->var_list);
+	    vart != NULL && !zthr_iscancelled(zthr);
+	    vart = list_head(&var->var_list)) {
+		mutex_exit(&var->var_lock);
+		rw_enter(&va->vd_lock, RW_READER);
+		uint64_t start, end;
+		anyraid_tile_metaslabs(pvd, vart->vart_tile, &start, &end);
+		/*
+		 * No new block may be allocated in the tile until its map
+		 * entry has moved: a block written to the old location
+		 * after its range was copied would be lost.
+		 */
+		for (uint64_t i = start; i < end; i++)
+			metaslab_disable_nowait(pvd->vdev_ms[i]);
+		for (uint64_t i = start; i < end && !zthr_iscancelled(zthr) &&
+		    var->var_failed_offset == UINT64_MAX; i++) {
+			pvd = process_one_metaslab(spa, pvd->vdev_ms[i], pvd,
+			    va, vart, zthr);
+		}
+
+		/*
+		 * Every copy of the tile must have landed, without error,
+		 * before the map can point at the destination.
+		 */
+		mutex_enter(&var->var_lock);
+		while (var->var_outstanding_bytes != 0)
+			cv_wait(&var->var_cv, &var->var_lock);
+		mutex_exit(&var->var_lock);
+
+		if (zthr_iscancelled(zthr) ||
+		    var->var_failed_offset != UINT64_MAX) {
+			anyraid_tile_pause(pvd, vart, start, end);
+			rw_exit(&va->vd_lock);
+			mutex_enter(&var->var_lock);
+			break;
+		}
+		rw_exit(&va->vd_lock);
+		rw_enter(&va->vd_lock, RW_WRITER);
+
+		anyraid_tile_t search;
+		search.at_tile_id = vart->vart_tile;
+		anyraid_tile_t *tile = avl_find(&va->vd_tile_map, &search,
+		    NULL);
+		VERIFY3P(tile, !=, NULL);
+		/*
+		 * The map may already point at the destination, when this
+		 * task finished before an export or crash and the flipped map
+		 * was synced.
+		 */
+		for (anyraid_tile_node_t *atn = list_head(&tile->at_list); atn;
+		    atn = list_next(&tile->at_list, atn)) {
+			if (atn->atn_disk != vart->vart_source_disk)
+				continue;
+			VERIFY3U(atn->atn_tile_idx, ==, vart->vart_source_idx);
+			atn->atn_disk = vart->vart_dest_disk;
+			atn->atn_tile_idx = vart->vart_dest_idx;
+			break;
+		}
+		mutex_enter(&var->var_lock);
+		list_remove(&var->var_list, vart);
+		list_insert_tail(&var->var_done_list, vart);
+		mutex_exit(&var->var_lock);
+		rw_exit(&va->vd_lock);
+		rw_enter(&va->vd_lock, RW_READER);
+		anyraid_tile_enable(pvd, vart, start, end);
+		rw_exit(&va->vd_lock);
+		mutex_enter(&var->var_lock);
+	}
+	spa_config_exit(spa, SCL_CONFIG, FTAG);
+	mutex_exit(&var->var_lock);
+
+	/*
+	 * The txg_wait_synced() here ensures that all relocate zio's have
+	 * completed, and var_failed_offset has been set if necessary.  It
+	 * also ensures that the progress of the last anyraid_relocate_sync()
+	 * is written to disk before anyraid_relocate_complete_sync() changes
+	 * the in-memory var_state.  vdev_anyraid_io_start() uses var_state to
+	 * determine if a relocate is in progress, in which case we may need to
+	 * write to both old and new locations.  Therefore we can only change
+	 * var_state once this is not necessary, which is once the on-disk
+	 * progress (in spa_ubsync) has been set past any possible writes (to
+	 * the end of the last metaslab).
+	 */
+	txg_wait_synced(spa->spa_dsl_pool, 0);
+
+	if (!zthr_iscancelled(zthr) && list_head(&var->var_list) == NULL) {
+		/*
+		 * We are not being canceled or paused, so the reflow must be
+		 * complete. In that case also mark it as completed on disk.
+		 */
+		ASSERT3U(var->var_failed_offset, ==, UINT64_MAX);
+		ASSERT(spa->spa_anyraid_relocate);
+		VERIFY0(dsl_sync_task(spa_name(spa), NULL,
+		    anyraid_relocate_complete_sync, spa,
+		    0, ZFS_SPACE_CHECK_NONE));
+	} else {
+		/*
+		 * Wait for all copy zio's to complete and for all the
+		 * raidz_reflow_sync() synctasks to be run.
+		 */
+		spa_history_log_internal(spa, "relocate pause",
+		    NULL, "offset=%llu failed_offset=%lld/%lld",
+		    (long long)var->var_offset,
+		    (long long)var->var_failed_task,
+		    (long long)var->var_failed_offset);
+		if (var->var_failed_offset != UINT64_MAX) {
+			/*
+			 * Reset progress so that we will retry everything
+			 * after the point that something failed.
+			 */
+			var->var_offset = var->var_failed_offset;
+			var->var_task = var->var_failed_task;
+			var->var_failed_offset = UINT64_MAX;
+			var->var_failed_task = UINT64_MAX;
+			var->var_waiting_for_resilver = B_TRUE;
+		}
+	}
+}
+
+void
+spa_start_anyraid_relocate_thread(spa_t *spa)
+{
+	ASSERT0P(spa->spa_anyraid_relocate_zthr);
+	spa->spa_anyraid_relocate_zthr = zthr_create("anyraid_relocate",
+	    spa_anyraid_relocate_thread_check, spa_anyraid_relocate_thread,
+	    spa, defclsyspri);
+}
+
+static boolean_t
+vdev_anyraid_expand_child_replacing(vdev_t *anyraid_vd)
+{
+	for (int i = 0; i < anyraid_vd->vdev_children; i++) {
+		/* Quick check if a child is being replaced */
+		if (!anyraid_vd->vdev_child[i]->vdev_ops->vdev_op_leaf)
+			return (B_TRUE);
+	}
+	return (B_FALSE);
+}
+
+void
+anyraid_dtl_reassessed(vdev_t *vd)
+{
+	spa_t *spa = vd->vdev_spa;
+	if (spa->spa_anyraid_relocate != NULL) {
+		vdev_anyraid_relocate_t *var = spa->spa_anyraid_relocate;
+		/*
+		 * we get called often from vdev_dtl_reassess() so make
+		 * sure it's our vdev and any replacing is complete
+		 */
+		if (vd->vdev_top->vdev_id == var->var_vd &&
+		    !vdev_anyraid_expand_child_replacing(vd->vdev_top)) {
+			mutex_enter(&var->var_lock);
+			if (var->var_waiting_for_resilver) {
+				vdev_dbgmsg(vd, "DTL reassessed, "
+				    "continuing anyraid relocate");
+				var->var_waiting_for_resilver = B_FALSE;
+				zthr_wakeup(spa->spa_anyraid_relocate_zthr);
+			}
+			mutex_exit(&var->var_lock);
+		}
+	}
+}
+
+int
+spa_anyraid_relocate_get_stats(spa_t *spa, pool_anyraid_relocate_stat_t *pars)
+{
+	vdev_anyraid_relocate_t *var = spa->spa_anyraid_relocate;
+
+	if (var == NULL) {
+		/* no removal in progress; find most recent completed */
+		for (int c = 0; c < spa->spa_root_vdev->vdev_children; c++) {
+			vdev_t *vd = spa->spa_root_vdev->vdev_child[c];
+			if (vdev_is_anyraid(vd)) {
+				vdev_anyraid_t *va = vd->vdev_tsd;
+
+				if (va->vd_relocate.var_end_time != 0 &&
+				    (var == NULL ||
+				    va->vd_relocate.var_end_time >
+				    var->var_end_time)) {
+					var = &va->vd_relocate;
+				}
+			}
+		}
+	}
+
+	if (var == NULL)
+		return (SET_ERROR(ENOENT));
+
+	pars->pars_state = var->var_state;
+	pars->pars_relocating_vdev = var->var_vd;
+
+	vdev_t *vd = vdev_lookup_top(spa, var->var_vd);
+	pars->pars_to_move = vd->vdev_stat.vs_alloc;
+
+	mutex_enter(&var->var_lock);
+	pars->pars_moved = var->var_bytes_copied;
+	for (int i = 0; i < TXG_SIZE; i++)
+		pars->pars_moved += var->var_bytes_copied_pertxg[i];
+	mutex_exit(&var->var_lock);
+
+	pars->pars_start_time = var->var_start_time;
+	pars->pars_end_time = var->var_end_time;
+	pars->pars_waiting_for_resilver = var->var_waiting_for_resilver;
+
+	return (0);
+}
+
+/*
+ * ==========================================================================
+ * CONTRACTION-SPECIFIC LOGIC
+ * ==========================================================================
+ */
+
+static int
+vdev_anyraid_check_contract_fast(vdev_t *tvd, vdev_t *lvd)
+{
+	vdev_anyraid_t *va = tvd->vdev_tsd;
+	rw_enter(&va->vd_lock, RW_READER);
+	const anyraid_freelist_t *af =
+	    &va->vd_children[lvd->vdev_id]->van_freelist;
+	uint32_t alloced = anyraid_freelist_alloc(af);
+	uint64_t free = 0;
+	for (int i = 0; i < tvd->vdev_children; i++) {
+		if (i == lvd->vdev_id)
+			continue;
+		vdev_anyraid_node_t *van = va->vd_children[i];
+		free += MAX(anyraid_child_free(va, van), 0);
+	}
+	rw_exit(&va->vd_lock);
+	return (free >= alloced ? 0 : SET_ERROR(ENOSPC));
+}
+
+int
+vdev_anyraid_check_contract(vdev_t *tvd, vdev_t *lvd, dmu_tx_t *tx)
+{
+	vdev_anyraid_t *va = tvd->vdev_tsd;
+	int error = 0;
+	spa_t *spa = tvd->vdev_spa;
+	if (spa_has_checkpoint(spa))
+		return (SET_ERROR(EBUSY));
+	if (spa->spa_anyraid_relocate != NULL)
+		return (SET_ERROR(EALREADY));
+	/* Every logical tile needs nparity + ndata distinct children. */
+	if (tvd->vdev_children <= va->vd_nparity + va->vd_ndata)
+		return (SET_ERROR(ENODEV));
+	if (lvd->vdev_parent != tvd || lvd->vdev_id >= tvd->vdev_children)
+		return (SET_ERROR(EINVAL));
+
+	if (!dmu_tx_is_syncing(tx))
+		return (vdev_anyraid_check_contract_fast(tvd, lvd));
+
+	vdev_anyraid_relocate_t *var = &va->vd_relocate;
+	anyraid_relocate_reset(var);
+	var->var_start_time = gethrestime_sec();
+	var->var_state = ARS_SCANNING;
+	var->var_vd = tvd->vdev_id;
+	ASSERT3S(va->vd_contracting_leaf, ==, -1);
+	va->vd_contracting_leaf = lvd->vdev_id;
+
+	/*
+	 * This is unlocked in the setup function, since we need the state to
+	 * remain consistent between the two.
+	 */
+	mutex_enter(&var->var_lock);
+	tvd->vdev_spa->spa_anyraid_relocate = var;
+
+	rw_enter(&va->vd_lock, RW_WRITER);
+
+	/*
+	 * Step 1: Calculate a movement plan that would empty the selected leaf
+	 * vdev of tiles
+	 */
+	avl_tree_t ft;
+	avl_create(&ft, rebal_cmp_free, sizeof (struct rebal_node),
+	    offsetof(struct rebal_node, node1));
+
+	uint64_t *num_tiles = kmem_zalloc(tvd->vdev_children *
+	    sizeof (*num_tiles), KM_SLEEP);
+	for (int c = 0; c < tvd->vdev_children; c++)
+		num_tiles[c] = (va->vd_children[c]->van_capacity);
+
+	num_tiles[lvd->vdev_id] = 0;
+
+	struct rebal_node *donor = NULL;
+	for (int i = 0; i < tvd->vdev_children; i++) {
+		struct rebal_node *rn = kmem_zalloc(sizeof (*rn), KM_SLEEP);
+		rn->cvd = i;
+		vdev_anyraid_node_t *n = va->vd_children[i];
+		uint32_t cap = n->van_capacity;
+		rn->alloc = anyraid_freelist_alloc(&n->van_freelist);
+		rn->free = cap - rn->alloc;
+		rn->arr = kmem_alloc(sizeof (*rn->arr) * cap, KM_SLEEP);
+		memset(rn->arr, -1, sizeof (*rn->arr) * cap);
+		populate_child_array(va, i, rn->arr, cap);
+		avl_add(&ft, rn);
+		if (i == lvd->vdev_id)
+			donor = rn;
+	}
+	anyraid_freelist_t *af = &va->vd_children[lvd->vdev_id]->van_freelist;
+	uint32_t tid = 0;
+	for (uint16_t o = 0; o < af->af_next_off; o++) {
+		if (anyraid_freelist_isfree(af, o))
+			continue;
+		boolean_t moved = B_FALSE;
+		struct rebal_node *receiver = avl_last(&ft);
+		while (receiver && receiver->free > 0) {
+			struct rebal_node *prev_rec =
+			    AVL_PREV(&ft, receiver);
+			moved = reloc_try_move_one(va,
+			    donor, o, receiver, &tid);
+			if (!moved) {
+				receiver = prev_rec;
+				continue;
+			}
+			avl_remove(&ft, receiver);
+			receiver->free--;
+			receiver->alloc++;
+			avl_add(&ft, receiver);
+			break;
+		}
+		if (!moved) {
+			/*
+			 * We couldn't find anywhere to put this tile, we can't
+			 * do contraction right now. It's possible that by
+			 * redoing the plan generation we could make different
+			 * choices earlier that would work; that feature is
+			 * left for future implementation.
+			 */
+			error = SET_ERROR(EXFULL);
+			goto out;
+		}
+	}
+
+	/*
+	 * Step 2: Calculate the new asize of the proposed movement plan
+	 */
+	uint64_t updated_asize = calculate_asize(tvd, num_tiles);
+
+	/*
+	 * Step 3: Verify that all the current data can fit in the proposed
+	 * movement plan
+	 */
+	anyraid_tile_t *at = avl_last(&va->vd_tile_map);
+	if (at != NULL && updated_asize / (va->vd_tile_size *
+	    va->vd_width) <= at->at_tile_id) {
+		/*
+		 * In this case we do have room to generate a full movement
+		 * plan, but we end up with not enough tiles to actually back
+		 * the whole space we would need to reach the highest-offset
+		 * currently allocated block without having a hole in the vdev.
+		 *
+		 * This mostly should not happen, since we strongly prefer
+		 * earlier metaslabs to ensure that tiles are allocated in
+		 * ascending logical order. But we should have logic to handle
+		 * it, just in case.
+		 */
+		error = SET_ERROR(EDOM);
+		goto out;
+	}
+
+	/*
+	 * Step 4: Disable all the metaslabs that will become unusable
+	 */
+	for (uint64_t m = updated_asize >> tvd->vdev_ms_shift;
+	    m < tvd->vdev_ms_count; m++) {
+		metaslab_disable_nowait(tvd->vdev_ms[m]);
+	}
+
+	avl_remove(&va->vd_children_tree, va->vd_children[lvd->vdev_id]);
+	va->vd_children[lvd->vdev_id]->van_capacity = 1;
+	avl_add(&va->vd_children_tree, va->vd_children[lvd->vdev_id]);
+	/*
+	 * At this point, the relocation plan has been generated and everything
+	 * else involved in setup is fail-proof. We leave the rest of the
+	 * process to happen in the _sync function, aside from some cleanup.
+	 */
+out:
+	if (error != 0) {
+		vdev_anyraid_relocate_task_t *vart;
+		while ((vart = list_remove_head(&var->var_list))) {
+			vdev_anyraid_node_t *van =
+			    va->vd_children[vart->vart_dest_disk];
+			anyraid_freelist_add(&van->van_freelist,
+			    vart->vart_dest_idx);
+			kmem_free(vart, sizeof (*vart));
+		}
+		var->var_state = ARS_FINISHED;
+		tvd->vdev_spa->spa_anyraid_relocate = NULL;
+		va->vd_contracting_leaf = -1;
+		mutex_exit(&var->var_lock);
+	}
+	rw_exit(&va->vd_lock);
+
+	kmem_free(num_tiles, tvd->vdev_children * sizeof (*num_tiles));
+
+	struct rebal_node *node;
+	void *cookie = NULL;
+	while ((node = avl_destroy_nodes(&ft, &cookie)) != NULL) {
+		kmem_free(node->arr, sizeof (*node->arr) *
+		    (node->free + node->alloc));
+		kmem_free(node, sizeof (*node));
+	}
+	avl_destroy(&ft);
+	/*
+	 * If error == 0 we're still holding the lock, which will be freed in
+	 * vdev_anyraid_setup_contract
+	 */
+	return (error);
+}
+
+void
+vdev_anyraid_setup_contract(vdev_t *tvd, dmu_tx_t *tx)
+{
+	vdev_anyraid_t *va = tvd->vdev_tsd;
+	vdev_anyraid_relocate_t *var = &va->vd_relocate;
+	ASSERT(MUTEX_HELD(&var->var_lock));
+	spa_t *spa = tvd->vdev_spa;
+	/* Active until spa_vdev_contraction_done() removes the leaf. */
+	spa_feature_incr(spa, SPA_FEATURE_ANYRAID_RELOCATE, tx);
+	if (list_head(&var->var_list) == NULL) {
+		mutex_exit(&var->var_lock);
+		anyraid_relocate_complete_sync(spa, tx);
+		return;
+	}
+
+	objset_t *mos = spa->spa_meta_objset;
+
+	var->var_object = dmu_object_alloc(mos, DMU_OTN_UINT32_METADATA,
+	    SPA_OLD_MAXBLOCKSIZE, DMU_OTN_UINT64_METADATA,
+	    sizeof (relocate_phys_t), tx);
+	VERIFY0(zap_add(mos, DMU_POOL_DIRECTORY_OBJECT, DMU_POOL_RELOCATE_OBJ,
+	    sizeof (uint64_t), 1, &var->var_object, tx));
+
+	tasklist_write(spa, var, tx);
+	mutex_exit(&var->var_lock);
+	spa_config_enter(spa, SCL_STATE_ALL, FTAG, RW_WRITER);
+	vdev_reopen(tvd);
+	spa_async_request(spa, SPA_ASYNC_CONFIG_UPDATE);
+	spa_config_exit(spa, SCL_STATE_ALL, FTAG);
+	zthr_wakeup(spa->spa_anyraid_relocate_zthr);
+}
+
+void
+vdev_anyraid_compact_children(vdev_t *vd)
+{
+	vdev_anyraid_t *va = vd->vdev_tsd;
+	vdev_anyraid_node_t **new_children = kmem_alloc(
+	    sizeof (*new_children) * vd->vdev_children, KM_SLEEP);
+	int idx = 0;
+	for (int c = 0; c <= vd->vdev_children; c++) {
+		vdev_anyraid_node_t *van = va->vd_children[c];
+		if (c == va->vd_contracting_leaf) {
+			avl_remove(&va->vd_children_tree, van);
+			anyraid_freelist_destroy(&van->van_freelist);
+			kmem_free(van, sizeof (*van));
+			continue;
+		}
+		if (c > va->vd_contracting_leaf)
+			van->van_id--;
+		new_children[idx++] = van;
+	}
+	kmem_free(va->vd_children, sizeof (*va->vd_children) *
+	    (vd->vdev_children + 1));
+	va->vd_children = new_children;
+
+	for (anyraid_tile_t *at = avl_first(&va->vd_tile_map); at;
+	    at = AVL_NEXT(&va->vd_tile_map, at)) {
+		for (anyraid_tile_node_t *atn = list_head(&at->at_list);
+		    atn; atn = list_next(&at->at_list, atn)) {
+			VERIFY3U(atn->atn_disk, !=, va->vd_contracting_leaf);
+			if (atn->atn_disk > va->vd_contracting_leaf)
+				atn->atn_disk--;
+		}
+	}
+}
 
 ZFS_MODULE_PARAM(zfs_vdev, vdev_, anyraid_min_tile_size, U64,
 	ZMOD_RW, "Minimum tile size for anyraid");
 ZFS_MODULE_PARAM(zfs_vdev, vdev_, anyraid_disk_shift, INT,
 	ZMOD_RW, "Default shift for tile size of anyraid vdevs");
+ZFS_MODULE_PARAM(zfs_vdev, anyraid_, relocate_max_bytes_pause, ULONG, ZMOD_RW,
+	"For testing, pause AnyRAID relocate after moving this many bytes");

@@ -475,6 +475,13 @@ root_vdev_actions_getprogress(vdev_t *vd, nvlist_t *nvl)
 	}
 	fnvlist_add_nvlist(nvl, ZPOOL_CONFIG_CONDENSE_STATS, cnv);
 	fnvlist_free(cnv);
+
+	pool_anyraid_relocate_stat_t pars;
+	if (spa_anyraid_relocate_get_stats(spa, &pars) == 0) {
+		fnvlist_add_uint64_array(nvl,
+		    ZPOOL_CONFIG_ANYRAID_RELOCATE_STATS, (uint64_t *)&pars,
+		    sizeof (pars) / sizeof (uint64_t));
+	}
 }
 
 static void
@@ -2004,7 +2011,7 @@ vdev_extra_sync(zio_t *zio, uint64_t *good_writes, vdev_t *vd, int flags,
 	if (!vdev_writeable(vd))
 		return;
 
-	if (vd->vdev_top->vdev_ops == &vdev_anyraid_ops) {
+	if (vdev_is_anyraid(vd->vdev_top)) {
 		vdev_anyraid_write_map_sync(vd, zio, txg, good_writes, flags,
 		    status);
 	}
@@ -2023,7 +2030,7 @@ vdev_extra_sync_all(spa_t *spa, int flags, uint64_t txg,
 	boolean_t have_extra = B_FALSE;
 
 	for (int i = 0; i < svdcount; i++) {
-		if (vdevs[i]->vdev_ops == &vdev_anyraid_ops) {
+		if (vdev_is_anyraid(vdevs[i])) {
 			have_extra = B_TRUE;
 			break;
 		}
