@@ -44,7 +44,9 @@ cleanup() {
 
 log_onexit cleanup
 
-log_must truncate -s 775M $TEST_BASE_DIR/vdev_file.{0,1,2,3,4}
+# Each child keeps 4 x (1M + 64M) for maps and 4.5M for labels, so
+# 779M holds 8 tiles of 64M and 1088M holds 12.
+log_must truncate -s 779M $TEST_BASE_DIR/vdev_file.{0,1,2,3,4}
 log_must truncate -s 1088M $TEST_BASE_DIR/vdev_file.5
 set_tunable64 ANYRAID_MIN_TILE_SIZE 67108864
 save_tunable ANYRAID_RELOCATE_MAX_BYTES_PAUSE
