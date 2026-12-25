@@ -1,0 +1,45 @@
+#!/usr/bin/python3
+# SPDX-License-Identifier: CDDL-1.0
+# ZTS_PREP hook: write tests/runfiles/ar-{a,b,c}.run into a ZTS tree copy.
+# a/b split the anyraid groups; c holds the anyraid tests that live in
+# cli_root groups.  The timeout is raised because TCG guests are slow.
+import configparser, sys, os
+copy = sys.argv[1]
+rd = os.path.join(copy, "tests/runfiles")
+TIMEOUT = os.environ.get("ZTS_TIMEOUT", "3600")
+lanes = {"a": [], "b": [], "c": []}
+skip = set()
+if os.environ.get("ZTS_SKIP"):
+    skip = set(open(os.environ["ZTS_SKIP"]).read().split())
+default = None
+for rf in ("common.run", "linux.run"):
+    cp = configparser.ConfigParser()
+    cp.read(os.path.join(rd, rf))
+    if default is None:
+        default = dict(cp["DEFAULT"])
+    for sec in cp.sections():
+        o = cp[sec]
+        tests = [t for t in eval(o["tests"]) if t not in skip]
+        tags = eval(o.get("tags", "[]"))
+        if "anyraid" in tags:
+            for i, lane in enumerate(("a", "b")):
+                part = tests[i::2]
+                if part:
+                    lanes[lane].append((sec + ("" if i == 0 else ""), o, part))
+        else:
+            ar = [t for t in tests if "anyraid" in t]
+            if ar:
+                lanes["c"].append((sec, o, ar))
+default["timeout"] = TIMEOUT
+for lane, secs in lanes.items():
+    with open(os.path.join(rd, "ar-%s.run" % lane), "w") as f:
+        f.write("[DEFAULT]\n")
+        for k, v in default.items():
+            f.write("%s = %s\n" % (k, v))
+        for sec, o, tests in secs:
+            f.write("\n[%s]\ntests = %r\n" % (sec, tests))
+            for k in ("pre", "post", "pre_user", "post_user", "user"):
+                if k in o and o[k] != default.get(k):
+                    f.write("%s = %s\n" % (k, o[k]))
+            f.write("tags = ['functional', 'ar']\n")
+    print(lane, sum(len(t) for _, _, t in secs), "tests")

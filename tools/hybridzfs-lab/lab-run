@@ -1,0 +1,92 @@
+#!/bin/bash
+# SPDX-License-Identifier: CDDL-1.0
+# Usage: lab-run NAME [first_phase]
+# Disposable TCG guest; disks are private sparse files under scratch/zts.
+set -euo pipefail
+S=/home/t3/HybridZFS-Lab/scratch
+Z=$S/zts
+name=$1
+first=${2:-1}
+K=6.12.122+deb13-amd64
+TREE=${LAB_TREE:-$S/anyraid}
+COPY=$Z/tree-$name
+OUT=$Z/out-$name
+D=$Z/disks-$name
+if [ "$first" = 1 ]; then
+	rm -rf "$COPY" "$OUT" "$D"
+	mkdir -p "$OUT" "$D"
+	rsync -a --exclude .git "$TREE/" "$COPY/"
+	truncate -s 2G "$D/a.raw"; truncate -s 2G "$D/b.raw"
+	truncate -s 3G "$D/c.raw"; truncate -s 4G "$D/d.raw"
+	truncate -s 4G "$D/e.raw"; truncate -s 6G "$D/f.raw"
+fi
+boot() { # phase powercut(0/1) disks...
+	local phase=$1 cut=$2; shift 2
+	local I
+	I=$(mktemp -d "$Z/initrd.XXXXXX")
+	mkdir -p "$I"/{bb,mods,extra}
+	cp "$S/root/usr/bin/busybox" "$I/bb/"
+	cp "$S/root/usr/bin/ksh93" "$Z/sudo" "$Z/xxh128sum" "$Z/lab.sh" "$I/extra/"
+	for m in fs/netfs/netfs net/9p/9pnet net/9p/9pnet_virtio fs/9p/9p \
+	    drivers/block/loop drivers/block/virtio_blk; do
+		xz -dc "$S/root/usr/lib/modules/$K/kernel/$m.ko.xz" \
+		    >"$I/mods/$(basename $m).ko"
+	done
+	cp "$Z/init" "$I/init"; chmod +x "$I/init"
+	cp -a /etc/alternatives "$I/extra/alternatives"
+	echo "$TREE" >"$I/treepath"
+	echo "$phase" >"$I/phase"
+	(cd "$I"; find . -print0 | cpio --null -o --format=newc --owner=0:0 \
+	    2>/dev/null) >"$I.cpio"
+	local drives=()
+	for d in "$@"; do
+		drives+=(-drive "file=$D/$d.raw,format=raw,if=virtio,cache=writeback")
+	done
+	local log=$OUT/console-$phase.log
+	qemu-system-x86_64 -machine pc,accel=tcg -cpu max -m 6144 -smp 2 \
+	    -nodefaults -no-user-config -display none -serial stdio \
+	    -monitor none -no-reboot -nic none \
+	    -fsdev local,id=u,path=/usr,security_model=none,readonly=on \
+	    -device virtio-9p-pci,fsdev=u,mount_tag=zts_usr \
+	    -fsdev local,id=t,path="$COPY",security_model=none \
+	    -device virtio-9p-pci,fsdev=t,mount_tag=zts_tree \
+	    -fsdev local,id=r,path="$OUT",security_model=none \
+	    -device virtio-9p-pci,fsdev=r,mount_tag=zts_out \
+	    "${drives[@]}" \
+	    -kernel "$S/root/boot/vmlinuz-$K" -initrd "$I.cpio" \
+	    -append 'console=ttyS0 quiet panic=5 rdinit=/init' >"$log" 2>&1 &
+	local qpid=$!
+	if [ "$cut" = 1 ]; then
+		while kill -0 $qpid 2>/dev/null; do
+			if grep -aq POWERCUT-ARM "$log"; then
+				local delay=$((RANDOM % 10 + 1))
+				sleep "$delay"
+				if kill -0 $qpid 2>/dev/null; then
+					kill -9 $qpid
+					echo "phase $phase: POWER CUT after ${delay}s" | tee -a "$OUT/powercuts"
+				fi
+				break
+			fi
+			sleep 1
+		done
+	fi
+	wait $qpid || :
+	rm -rf "$I" "$I.cpio"
+	grep -a "LAB\|GUEST END\|NOTE\|Kernel panic\|BUG:\|VERIFY\|PANIC" "$log" | tail -5
+	grep -aq "LAB FAIL\|Kernel panic\|BUG:\|PANIC" "$log" && return 1
+	grep -aq "PHASE DONE" "$log" && return 0
+	# Killed by the power cut after it was armed: the next phase checks.
+	[ "$cut" = 1 ] && grep -aq POWERCUT-ARM "$log" &&
+	    grep -q "phase $phase: POWER CUT" "$OUT/powercuts" 2>/dev/null
+}
+for p in 1 2 3 4; do
+	[ "$p" -lt "$first" ] && continue
+	case $p in
+	1) boot 1 1 a b c d e f ;;
+	2) boot 2 1 a b c d e f ;;
+	3) boot 3 0 a b c d e f ;;
+	4) boot 4 0 a b c d f ;;
+	esac || { echo "phase $p FAILED"; exit 1; }
+	echo "phase $p ok"
+done
+echo "LAB CAMPAIGN PASSED"

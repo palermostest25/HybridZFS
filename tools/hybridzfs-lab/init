@@ -1,0 +1,83 @@
+#!/bb/busybox sh
+# SPDX-License-Identifier: CDDL-1.0
+# HybridZFS ZTS guest: disposable TCG VM, no network, no host block devices.
+# Host /usr is shared read-only; the build tree copy and results dir are
+# the only writable shares.
+[ "$$" = 1 ] || exit 88
+B=/bb/busybox
+$B mkdir -p /proc /sys /dev /tmp /var/tmp /etc /bin /sbin /usr /run
+$B mount -t proc proc /proc
+$B mount -t sysfs sysfs /sys
+$B mount -t devtmpfs devtmpfs /dev
+stop() { echo "GUEST END rc=$1"; $B sync; $B poweroff -f; }
+trap 'stop $?' EXIT
+set -eu
+for m in netfs 9pnet 9pnet_virtio 9p loop; do $B insmod /mods/$m.ko; done
+$B mount -t 9p -o trans=virtio,version=9p2000.L,ro,msize=262144 zts_usr /usr
+$B ln -s usr/lib /lib
+$B ln -s usr/lib64 /lib64
+TREE=$($B cat /treepath)
+$B mkdir -p "$TREE" /results
+$B mount -t 9p -o trans=virtio,version=9p2000.L,rw,msize=262144,cache=none zts_tree "$TREE"
+$B mount -t 9p -o trans=virtio,version=9p2000.L,rw,msize=262144 zts_out /results
+$B mount -t tmpfs -o size=7g tmpfs /var/tmp
+$B mount -t tmpfs -o size=256m tmpfs /tmp
+$B mkdir -p /dev/shm /dev/pts /var/run /etc/zfs /root
+$B mount -t tmpfs tmpfs /dev/shm
+$B mount -t devpts devpts /dev/pts
+for f in /usr/bin/*; do $B ln -s "$f" /bin/; done
+for f in /usr/sbin/*; do $B ln -s "$f" /sbin/ 2>/dev/null || :; done
+$B rm -f /bin/ksh93 /bin/ksh /bin/sudo /bin/xxh128sum
+$B cp /extra/ksh93 /bin/ksh93
+$B ln -sf /bin/ksh93 /bin/ksh
+$B cp /extra/sudo /bin/sudo
+$B cp /extra/xxh128sum /bin/xxh128sum
+$B chmod 755 /bin/sudo /bin/xxh128sum /bin/ksh93
+$B ln -sf /proc/mounts /etc/mtab
+$B cp -a /extra/alternatives /etc/alternatives
+$B mount -o bind /bin/sudo /usr/bin/sudo
+echo 'root:x:0:0:root:/root:/bin/sh' >/etc/passwd
+echo 'root:x:0:' >/etc/group
+echo 'daemon:x:1:' >>/etc/group
+echo 'bin:x:2:' >>/etc/group
+echo 'sys:x:3:' >>/etc/group
+echo 'adm:x:4:' >>/etc/group
+echo 'staff:x:50:' >>/etc/group
+echo 'nogroup:x:65534:' >>/etc/group
+echo 'nobody:x:65534:65534:nobody:/nonexistent:/bin/false' >>/etc/passwd
+echo '127.0.0.1 localhost' >/etc/hosts
+echo zts-guest >/proc/sys/kernel/hostname
+/bin/ip link set lo up 2>/dev/null || :
+export PATH=/bin:/sbin HOME=/root LANG=C.UTF-8
+# Guard: only loop/ram devices, plus the lab's own virtio disks in lab mode.
+if [ -f /phase ]; then
+	$B insmod /mods/virtio_blk.ko
+	$B sleep 2
+	test -z "$(ls /sys/block | grep -Ev '^(ram|loop)[0-9]+$|^vd[a-h]$' || :)"
+else
+	test -z "$(ls /sys/block | grep -Ev '^(ram|loop)[0-9]+$' || :)"
+fi
+uname -a
+cd "$TREE"
+insmod "$TREE/module/spl.ko"
+insmod "$TREE/module/zfs.ko"
+echo 1 >/proc/sys/kernel/panic_on_oops
+if [ -f /phase ]; then
+	rc=0
+	export LD_LIBRARY_PATH="$TREE/.libs"
+	export PATH="$TREE/.libs:$PATH"
+	/bin/bash /extra/lab.sh "$(cat /phase)" || rc=$?
+	echo "LAB rc=$rc"
+else
+	args=$(cat /args)
+	echo "ZTS ARGS: $args"
+	rc=0
+	# shellcheck disable=SC2086
+	./scripts/zfs-tests.sh -d /var/tmp $args >/results/zts.out 2>&1 || rc=$?
+	echo "ZTS rc=$rc"
+	tail -40 /results/zts.out
+fi
+cp -r /var/tmp/test_results /results/ 2>/dev/null || :
+cat /proc/spl/kstat/zfs/dbgmsg >/results/dbgmsg 2>/dev/null || :
+dmesg >/results/dmesg
+exit 0

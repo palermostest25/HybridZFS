@@ -1,0 +1,14 @@
+# SPDX-License-Identifier: CDDL-1.0
+# Sourced by build-debs.sh: a private toolchain prefix extracted from Debian
+# packages into $S/root (nothing installed on the host).
+export S=/home/t3/HybridZFS-Lab/scratch R=/home/t3/HybridZFS-Phase-R P=/home/t3/HybridZFS-Lab K=6.12.122+deb13-amd64
+export E=/home/t3/HybridZFS-Lab/evidence U=$S/root/usr
+export L=$U/lib/x86_64-linux-gnu H=$U/src/linux-headers-$K
+export CPPFLAGS="-I$U/include -I$U/include/tirpc -I$U/include/x86_64-linux-gnu" LDFLAGS="-L$L" PKG_CONFIG_PATH=$L/pkgconfig
+export PATH=$U/bin:$U/sbin:$PATH
+export LD_LIBRARY_PATH="$L"
+export PYTHONPATH="$U/lib/python3/dist-packages"
+export M4=$U/bin/m4 AUTOCONF=$U/bin/autoconf AUTOHEADER=$U/bin/autoheader AUTOM4TE=$U/bin/autom4te
+export AC_MACRODIR=$U/share/autoconf autom4te_perllibdir=$U/share/autoconf trailer_m4=$U/share/autoconf/autoconf/trailer.m4
+export PERL5LIB=$U/share/automake-1.17 ACLOCAL_PATH=$U/share/aclocal
+export ACLOCAL_AUTOMAKE_DIR=$U/share/aclocal-1.17 AUTOMAKE_LIBDIR=$U/share/automake-1.17
