@@ -149,6 +149,7 @@ unsigned long anyraid_relocate_max_bytes_pause = 0;
 
 static int tasklist_read(vdev_t *vd);
 static void anyraid_scrub_done(spa_t *spa, dmu_tx_t *tx, void *arg);
+static void anyraid_unrestrict(vdev_t *vd, boolean_t enable);
 
 struct anyraid_done_arg {
 	vdev_t *vd;
@@ -423,6 +424,7 @@ vdev_anyraid_fini(vdev_t *vd)
 	avl_destroy(&va->vd_children_tree);
 	zfs_rangelock_fini(&va->vd_rangelock);
 	vdev_anyraid_relocate_t *var = &va->vd_relocate;
+	anyraid_unrestrict(vd, B_FALSE);
 	mutex_destroy(&var->var_lock);
 	cv_destroy(&var->var_cv);
 	list_destroy(&var->var_list);
@@ -1624,6 +1626,7 @@ vdev_anyraid_close(vdev_t *vd)
 	var->var_synced_offset = var->var_offset = 0;
 	var->var_synced_task = var->var_task = 0;
 	var->var_state = ARS_NONE;
+	anyraid_unrestrict(vd, B_FALSE);
 }
 
 /*
@@ -2942,6 +2945,80 @@ anyraid_tile_pause(vdev_t *vd, vdev_anyraid_relocate_task_t *vart,
 	vart->vart_dis_ms = 1;
 }
 
+/*
+ * While a rebalance holds tiles reserved, fewer logical tiles can be mapped
+ * than the vdev's size promises.  Disable the metaslabs of every unmapped
+ * logical tile beyond those that the free tiles can still back, lowest
+ * first, so that no allocation needs a tile that cannot be mapped.
+ */
+static void
+anyraid_restrict_unmappable(vdev_t *vd)
+{
+	vdev_anyraid_t *va = vd->vdev_tsd;
+	vdev_anyraid_relocate_t *var = &va->vd_relocate;
+	int children = vd->vdev_children;
+
+	ASSERT(RW_LOCK_HELD(&va->vd_lock));
+	if (var->var_restricted != NULL || vd->vdev_ms_count == 0)
+		return;
+
+	uint64_t *nfree = kmem_alloc(sizeof (*nfree) * children, KM_SLEEP);
+	for (int c = 0; c < children; c++)
+		nfree[c] = MAX(anyraid_child_free(va, va->vd_children[c]), 0);
+	uint64_t spare = anyraid_free_stripes(nfree, children,
+	    va->vd_nparity + va->vd_ndata);
+	kmem_free(nfree, sizeof (*nfree) * children);
+	/*
+	 * A block allocated just before the metaslabs were disabled may
+	 * still map a tile that is restricted here.  Such blocks come from
+	 * metaslabs the allocators had active, at most two each, so keep
+	 * that many stripes in reserve for them.
+	 */
+	uint64_t margin = 2 * (uint64_t)vd->vdev_spa->spa_alloc_count;
+	spare = spare > margin ? spare - margin : 0;
+
+	var->var_restricted_count = vd->vdev_ms_count;
+	var->var_restricted = kmem_zalloc(vd->vdev_ms_count, KM_SLEEP);
+	uint64_t ltsize = va->vd_tile_size * va->vd_width;
+	uint64_t ntiles = ((vd->vdev_ms_count << vd->vdev_ms_shift) +
+	    ltsize - 1) / ltsize;
+	for (uint64_t t = 0; t < ntiles; t++) {
+		anyraid_tile_t search;
+		search.at_tile_id = t;
+		if (avl_find(&va->vd_tile_map, &search, NULL) != NULL)
+			continue;
+		if (spare > 0) {
+			spare--;
+			continue;
+		}
+		uint64_t start, end;
+		anyraid_tile_metaslabs(vd, t, &start, &end);
+		for (uint64_t m = start; m < end; m++) {
+			if (var->var_restricted[m])
+				continue;
+			metaslab_disable_nowait(vd->vdev_ms[m]);
+			var->var_restricted[m] = 1;
+		}
+	}
+}
+
+static void
+anyraid_unrestrict(vdev_t *vd, boolean_t enable)
+{
+	vdev_anyraid_t *va = vd->vdev_tsd;
+	vdev_anyraid_relocate_t *var = &va->vd_relocate;
+
+	if (var->var_restricted == NULL)
+		return;
+	for (uint64_t m = 0; enable && m < var->var_restricted_count; m++) {
+		if (var->var_restricted[m])
+			metaslab_enable(vd->vdev_ms[m], B_FALSE, B_FALSE);
+	}
+	kmem_free(var->var_restricted, var->var_restricted_count);
+	var->var_restricted = NULL;
+	var->var_restricted_count = 0;
+}
+
 static int
 tasklist_read(vdev_t *vd)
 {
@@ -3093,6 +3170,11 @@ disable_tail:
 	kmem_free(num_tiles, vd->vdev_children * sizeof (*num_tiles));
 	var->var_nonalloc = vd->vdev_asize - updated_asize;
 	vdev_update_nonallocating_space(vd, var->var_nonalloc, B_TRUE);
+	if (va->vd_contracting_leaf == -1 && var->var_state == ARS_SCANNING) {
+		rw_enter(&va->vd_lock, RW_READER);
+		anyraid_restrict_unmappable(vd);
+		rw_exit(&va->vd_lock);
+	}
 	if (va->vd_contracting_leaf != -1) {
 		uint64_t start = MIN(vd->vdev_ms_count,
 		    updated_asize >> vd->vdev_ms_shift);
@@ -3195,6 +3277,7 @@ anyraid_scrub_done(spa_t *spa, dmu_tx_t *tx, void *arg)
 
 	boolean_t contracting = va->vd_contracting_leaf != -1;
 	if (!contracting) {
+		anyraid_unrestrict(ada->vd, B_TRUE);
 		spa_feature_decr(spa, SPA_FEATURE_ANYRAID_RELOCATE, tx);
 		vdev_update_nonallocating_space(ada->vd, var->var_nonalloc,
 		    B_FALSE);
@@ -3537,6 +3620,7 @@ vdev_anyraid_setup_rebalance(vdev_t *vd, dmu_tx_t *tx)
 	}
 
 	uint64_t updated_asize = calculate_asize(vd, num_tiles);
+	anyraid_restrict_unmappable(vd);
 	rw_exit(&va->vd_lock);
 	kmem_free(num_tiles, vd->vdev_children * sizeof (*num_tiles));
 	ASSERT3U(vd->vdev_asize, >=, updated_asize);

@@ -71,6 +71,12 @@ typedef struct vdev_anyraid_relocate {
 	kcondvar_t	var_cv;
 	uint64_t	var_nonalloc;
 	uint64_t	var_object;
+	/*
+	 * Metaslabs disabled during a rebalance because their logical
+	 * tiles could not be mapped while tiles are reserved for it.
+	 */
+	uint8_t		*var_restricted;
+	uint64_t	var_restricted_count;
 } vdev_anyraid_relocate_t;
 
 typedef struct vdev_anyraid {
