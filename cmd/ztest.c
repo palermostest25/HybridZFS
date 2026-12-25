@@ -787,7 +787,8 @@ static ztest_option_t option_table[] = {
 	    DEFAULT_RAID_CHILDREN, NULL},
 	{ 'R',	"raid-parity", "INTEGER", "Raid parity",
 	    DEFAULT_RAID_PARITY, NULL},
-	{ 'K',  "raid-kind", "raidz|eraidz|draid|anymirror|random", "Raid kind",
+	{ 'K',  "raid-kind", "raidz|eraidz|draid|anymirror|anyraidz|random",
+	    "Raid kind",
 	    NO_DEFAULT, "random"},
 	{ 'D',	"draid-data", "INTEGER", "Number of draid data drives",
 	    DEFAULT_DRAID_DATA, NULL},
@@ -1412,7 +1413,7 @@ process_options(int argc, char **argv)
 	}
 
 	if (strcmp(raid_kind, "random") == 0) {
-		switch (ztest_random_flags(4, B_FALSE)) {
+		switch (ztest_random_flags(5, B_FALSE)) {
 		case 0:
 			raid_kind = "raidz";
 			break;
@@ -1424,6 +1425,9 @@ process_options(int argc, char **argv)
 			break;
 		case 3:
 			raid_kind = "anymirror";
+			break;
+		case 4:
+			raid_kind = "anyraidz";
 			break;
 		}
 
@@ -1505,8 +1509,14 @@ process_options(int argc, char **argv)
 		if (zo->zo_vdev_size < min_devsize)
 			zo->zo_vdev_size = min_devsize;
 
-		zo->zo_raid_parity = MIN(zo->zo_raid_parity,
-		    zo->zo_raid_children - 1);
+		/* raidz parity: at least 1, and at least one data column */
+		zo->zo_raid_parity = MAX(1, MIN(zo->zo_raid_parity,
+		    MIN(VDEV_RAIDZ_MAXPARITY, zo->zo_raid_children - 1)));
+		if (zo->zo_raid_children < 2)
+			zo->zo_raid_children = 2;
+
+		/* anyraid maps are only synced for top-level anyraid vdevs */
+		zo->zo_mirrors = 0;
 
 		(void) strlcpy(zo->zo_raid_type, VDEV_TYPE_ANYRAIDZ,
 		    sizeof (zo->zo_raid_type));
@@ -1708,8 +1718,10 @@ make_vdev_raid(const char *path, const char *aux, const char *pool, size_t size,
 		    type);
 	} else if (strcmp(ztest_opts.zo_raid_type, VDEV_TYPE_ANYRAIDZ) == 0) {
 		enum vdev_anyraid_parity_type type = VAP_RAIDZ;
-		uint64_t ndata = ztest_opts.zo_draid_data;
-		fnvlist_add_uint64(raid, ZPOOL_CONFIG_ANYRAID_NDATA, ndata);
+		uint64_t ndata = MIN(ztest_opts.zo_draid_data,
+		    r - ztest_opts.zo_raid_parity);
+		fnvlist_add_uint8(raid, ZPOOL_CONFIG_ANYRAID_NDATA,
+		    (uint8_t)ndata);
 		fnvlist_add_uint8(raid, ZPOOL_CONFIG_ANYRAID_PARITY_TYPE,
 		    type);
 	}
@@ -3423,7 +3435,8 @@ ztest_spa_upgrade(ztest_ds_t *zd, uint64_t id)
 
 	/* dRAID added after feature flags, skip upgrade test. */
 	if (strcmp(ztest_opts.zo_raid_type, VDEV_TYPE_DRAID) == 0 ||
-	    strcmp(ztest_opts.zo_raid_type, VDEV_TYPE_ANYMIRROR) == 0)
+	    strcmp(ztest_opts.zo_raid_type, VDEV_TYPE_ANYMIRROR) == 0 ||
+	    strcmp(ztest_opts.zo_raid_type, VDEV_TYPE_ANYRAIDZ) == 0)
 		return;
 
 	mutex_enter(&ztest_vdev_lock);
@@ -4068,7 +4081,7 @@ ztest_vdev_attach_detach(ztest_ds_t *zd, uint64_t id)
 	 * mirror vdev -- in which case, pick a random child. For anyraid vdevs,
 	 * attachment occurs at the parent level.
 	 */
-	while (oldvd->vdev_children != 0 && !anyraid) {
+	while (oldvd->vdev_children != 0 && !vdev_is_anyraid(oldvd)) {
 		oldvd_has_siblings = B_TRUE;
 		ASSERT3U(oldvd->vdev_children, >=, 2);
 		oldvd = oldvd->vdev_child[ztest_random(oldvd->vdev_children)];
@@ -4163,7 +4176,7 @@ ztest_vdev_attach_detach(ztest_ds_t *zd, uint64_t id)
 	 * If newvd is a distributed spare and it's being attached to a
 	 * dRAID which is not its parent it should fail with ENOTSUP.
 	 */
-	if (anyraid)
+	if (oldvd_is_anyraid)
 		expected_error = 0;
 	else if (pvd->vdev_ops != &vdev_mirror_ops &&
 	    pvd->vdev_ops != &vdev_root_ops && (!replacing ||
@@ -8994,6 +9007,21 @@ ztest_raidz_expand_run(ztest_shared_t *zs, spa_t *spa)
 }
 
 /*
+ * Whether the anyraid relocation, including its scrub and, for a
+ * contraction, the removal of the leaf, has finished.
+ */
+static boolean_t
+ztest_anyraid_relocate_done(spa_t *spa, pool_anyraid_relocate_stat_t *pars)
+{
+	spa_config_enter(spa, SCL_CONFIG, FTAG, RW_READER);
+	int error = spa_anyraid_relocate_get_stats(spa, pars);
+	boolean_t done = error != 0 || (pars->pars_state == ARS_FINISHED &&
+	    spa->spa_anyraid_relocate == NULL);
+	spa_config_exit(spa, SCL_CONFIG, FTAG);
+	return (done);
+}
+
+/*
  * After the rebalance was killed, check that the pool is healthy
  */
 static void
@@ -9016,11 +9044,7 @@ ztest_anyraid_rebal_check(spa_t *spa)
 		txg_wait_synced(spa_get_dsl(spa), 0);
 		(void) poll(NULL, 0, 500); /* wait 1/2 second */
 
-		spa_config_enter(spa, SCL_CONFIG, FTAG, RW_READER);
-		(void) spa_anyraid_relocate_get_stats(spa, pars);
-		spa_config_exit(spa, SCL_CONFIG, FTAG);
-	} while (pars->pars_state < DSS_FINISHED &&
-	    pars->pars_moved < pars->pars_to_move);
+	} while (!ztest_anyraid_relocate_done(spa, pars));
 
 	if (ztest_opts.zo_verbose >= 1) {
 		(void) printf("verifying an interrupted anyraid "
@@ -9028,6 +9052,10 @@ ztest_anyraid_rebal_check(spa_t *spa)
 	}
 
 	/* Will fail here if there is non-recoverable corruption detected */
+	int error = ztest_scrub_impl(spa);
+	if (error == EBUSY)
+		error = 0;
+	VERIFY0(error);
 	VERIFY0(spa_approx_errlog_size(spa));
 
 	if (ztest_opts.zo_verbose >= 1) {
@@ -9138,7 +9166,9 @@ ztest_anyraid_rebal_run(ztest_shared_t *zs, spa_t *spa)
 	/* XXX - do we want some I/O load during the rebalance? */
 
 	cvd = arvd->vdev_child[0];
+	spa_config_enter(spa, SCL_VDEV, FTAG, RW_READER);
 	csize = vdev_get_min_asize(cvd);
+	spa_config_exit(spa, SCL_VDEV, FTAG);
 	uint_t new_mult = ztest_random(5) + 1;
 	csize = (csize * new_mult) / 2;
 	/*
@@ -9251,11 +9281,7 @@ ztest_anyraid_contract_check(spa_t *spa)
 		txg_wait_synced(spa_get_dsl(spa), 0);
 		(void) poll(NULL, 0, 500); /* wait 1/2 second */
 
-		spa_config_enter(spa, SCL_CONFIG, FTAG, RW_READER);
-		(void) spa_anyraid_relocate_get_stats(spa, pars);
-		spa_config_exit(spa, SCL_CONFIG, FTAG);
-	} while (pars->pars_state != ARS_FINISHED &&
-	    pars->pars_moved < pars->pars_to_move);
+	} while (!ztest_anyraid_relocate_done(spa, pars));
 
 	if (ztest_opts.zo_verbose >= 1) {
 		(void) printf("verifying an interrupted anyraid "
@@ -9263,6 +9289,10 @@ ztest_anyraid_contract_check(spa_t *spa)
 	}
 
 	/* Will fail here if there is non-recoverable corruption detected */
+	int error = ztest_scrub_impl(spa);
+	if (error == EBUSY)
+		error = 0;
+	VERIFY0(error);
 	VERIFY0(spa_approx_errlog_size(spa));
 
 	if (ztest_opts.zo_verbose >= 1) {
@@ -9300,9 +9330,11 @@ ztest_anyraid_contract_run(ztest_shared_t *zs, spa_t *spa)
 	/* XXX - do we want some I/O load during the contraction? */
 
 	cvd = arvd->vdev_child[child];
+	spa_config_enter(spa, SCL_VDEV, FTAG, RW_READER);
 	csize = vdev_get_min_asize(cvd) + VDEV_LABEL_START_SIZE +
 	    VDEV_LABEL_END_SIZE +
 	    VDEV_ANYRAID_TOTAL_MAP_SIZE;
+	spa_config_exit(spa, SCL_VDEV, FTAG);
 	/*
 	 * Path to vdev to be attached
 	 */
@@ -9334,9 +9366,11 @@ ztest_anyraid_contract_run(ztest_shared_t *zs, spa_t *spa)
 	}
 	kmem_free(newpath, MAXPATHLEN);
 
+	spa_config_enter(spa, SCL_VDEV, FTAG, RW_READER);
 	uint_t child_tiles = vdev_anyraid_child_num_tiles(arvd, cvd);
 	uint64_t used = arvd->vdev_stat.vs_alloc * child_tiles /
 	    vdev_anyraid_child_num_tiles(arvd, NULL);
+	spa_config_exit(spa, SCL_VDEV, FTAG);
 	uint64_t contract_max = (used * multiple) / 10;
 	anyraid_relocate_max_bytes_pause = contract_max;
 
