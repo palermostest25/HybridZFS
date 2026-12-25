@@ -60,6 +60,7 @@
 #include <sys/vdev_raidz.h>
 #include <sys/vdev_draid.h>
 #include <sys/vdev_anyraid.h>
+#include <sys/vdev_anyraid_impl.h>
 #include <sys/metaslab.h>
 #include <sys/metaslab_impl.h>
 #include <sys/mmp.h>
@@ -8714,6 +8715,9 @@ spa_vdev_attach(spa_t *spa, uint64_t guid, nvlist_t *nvroot, int replacing,
 			return (spa_vdev_exit(spa, NULL, txg,
 			    ZFS_ERR_RAIDZ_EXPAND_IN_PROGRESS));
 		}
+	} else if (anyraid && spa->spa_anyraid_relocate != NULL) {
+		/* The relocation plan is for the current children. */
+		return (spa_vdev_exit(spa, NULL, txg, EBUSY));
 	} else if (!anyraid && !oldvd->vdev_ops->vdev_op_leaf) {
 		return (spa_vdev_exit(spa, NULL, txg, ENOTSUP));
 	}
@@ -12751,16 +12755,28 @@ spa_condense_debug_cancel(spa_t *spa)
 }
 #endif
 
+/*
+ * The vdevs of a rebalance or contraction are named by guid and looked up
+ * in syncing context, where the vdev tree cannot change under the task.
+ */
+typedef struct spa_relocate_arg {
+	uint64_t sra_vdev_guid;
+	uint64_t sra_leaf_guid;
+} spa_relocate_arg_t;
+
 static int
 spa_check_start_rebalance(void *arg, dmu_tx_t *tx)
 {
-	vdev_t *vd = (vdev_t *)arg;
-	spa_t *spa = vd->vdev_spa;
-	if (!vdev_is_anyraid(vd))
+	spa_relocate_arg_t *sra = arg;
+	spa_t *spa = dmu_tx_pool(tx)->dp_spa;
+	vdev_t *vd = spa_lookup_by_guid(spa, sra->sra_vdev_guid, B_FALSE);
+	if (vd == NULL)
+		return (SET_ERROR(ENOENT));
+	if (!vdev_is_anyraid(vd) || vd != vd->vdev_top)
 		return (SET_ERROR(EINVAL));
 	if (vdev_anyraid_relocate_status(vd)->var_state == ARS_SCANNING)
 		return (SET_ERROR(EALREADY));
-	if (vd->vdev_spa->spa_anyraid_relocate != NULL)
+	if (spa->spa_anyraid_relocate != NULL)
 		return (SET_ERROR(EEXIST));
 	if (!spa_feature_is_enabled(spa, SPA_FEATURE_ANYRAID_RELOCATE))
 		return (SET_ERROR(ENOTSUP));
@@ -12769,82 +12785,98 @@ spa_check_start_rebalance(void *arg, dmu_tx_t *tx)
 		    ZFS_ERR_CHECKPOINT_EXISTS : ZFS_ERR_DISCARDING_CHECKPOINT;
 		return (SET_ERROR(error));
 	}
-
-	(void) tx;
 	return (0);
 }
 
 static void
 spa_sync_start_rebalance(void *arg, dmu_tx_t *tx)
 {
-	vdev_t *vd = (vdev_t *)arg;
-	ASSERT(vdev_is_anyraid(vd));
+	spa_relocate_arg_t *sra = arg;
+	spa_t *spa = dmu_tx_pool(tx)->dp_spa;
+	vdev_t *vd = spa_lookup_by_guid(spa, sra->sra_vdev_guid, B_FALSE);
+	VERIFY(vd != NULL && vdev_is_anyraid(vd));
 	vdev_anyraid_setup_rebalance(vd, tx);
+}
+
+/*
+ * Theoretically, if every single tile was getting moved, we could need
+ * vd->vdev_asize / va->vd_tile_size * sizeof (relocate_task_phys_t) bytes
+ * to store all the tasks, plus the dnode and indirect blocks.
+ */
+static int
+spa_rebalance_guid(spa_t *spa, uint64_t guid)
+{
+	spa_relocate_arg_t sra = { .sra_vdev_guid = guid };
+	uint_t blocks = 6;
+
+	spa_config_enter(spa, SCL_VDEV, FTAG, RW_READER);
+	vdev_t *vd = spa_lookup_by_guid(spa, guid, B_FALSE);
+	if (vd == NULL) {
+		spa_config_exit(spa, SCL_VDEV, FTAG);
+		return (SET_ERROR(ENOENT));
+	}
+	if (vdev_is_anyraid(vd) && vd == vd->vdev_top) {
+		vdev_anyraid_t *va = vd->vdev_tsd;
+		blocks += (vd->vdev_asize / va->vd_tile_size *
+		    sizeof (relocate_task_phys_t)) >> SPA_OLD_MAXBLOCKSHIFT;
+	}
+	spa_config_exit(spa, SCL_VDEV, FTAG);
+
+	return (dsl_sync_task(spa->spa_name, spa_check_start_rebalance,
+	    spa_sync_start_rebalance, &sra, blocks, ZFS_SPACE_CHECK_NORMAL));
 }
 
 int
 spa_rebalance_vdevs(spa_t *spa, const uint64_t *guids, uint_t count)
 {
 	if (count == 0)
-		return (ENOENT);
+		return (SET_ERROR(ENOENT));
 	ASSERT(guids);
-	uint_t lasterror = 0;
-	for (uint_t c = 0; c < count; c++) {
-		vdev_t *vd = spa_lookup_by_guid(spa, guids[c], B_FALSE);
-		if (vd == NULL) {
-			lasterror = SET_ERROR(ENOENT);
-			break;
-		}
-
-		lasterror = dsl_sync_task(spa->spa_name,
-		    spa_check_start_rebalance, spa_sync_start_rebalance,
-		    vd, 6, ZFS_SPACE_CHECK_NORMAL);
-		if (lasterror)
-			break;
-	}
-	return (lasterror);
+	int error = 0;
+	for (uint_t c = 0; c < count && error == 0; c++)
+		error = spa_rebalance_guid(spa, guids[c]);
+	return (error);
 }
 
 int
 spa_rebalance_all(spa_t *spa)
 {
-	vdev_t *rvd = spa->spa_root_vdev;
 	uint_t count = 0;
-	uint_t lasterror = 0;
+	int error = 0;
 
-	for (int c = 0; c < rvd->vdev_children; c++) {
+	spa_config_enter(spa, SCL_VDEV, FTAG, RW_READER);
+	vdev_t *rvd = spa->spa_root_vdev;
+	uint64_t *guids = kmem_alloc(rvd->vdev_children * sizeof (uint64_t),
+	    KM_SLEEP);
+	uint64_t nchildren = rvd->vdev_children;
+	for (uint64_t c = 0; c < nchildren; c++) {
 		vdev_t *cvd = rvd->vdev_child[c];
-		if (!vdev_is_anyraid(cvd))
-			continue;
-		count++;
-		/*
-		 * Theoretically, if every single tile was getting moved, we
-		 * could need vd->vdev_asize / va->vd_tile_size *
-		 * sizeof (relocate_task_phys_t) bytes to store all the tasks,
-		 * plus the dnode and indirect blocks.
-		 */
-		vdev_anyraid_t *va = cvd->vdev_tsd;
-		uint_t blocks = ((cvd->vdev_asize / va->vd_tile_size * 32) >>
-		    SPA_OLD_MAXBLOCKSHIFT) + 6;
-		lasterror = dsl_sync_task(spa->spa_name,
-		    spa_check_start_rebalance, spa_sync_start_rebalance,
-		    cvd, blocks, ZFS_SPACE_CHECK_NORMAL);
-		if (lasterror)
-			break;
+		if (vdev_is_anyraid(cvd))
+			guids[count++] = cvd->vdev_guid;
 	}
+	spa_config_exit(spa, SCL_VDEV, FTAG);
+
+	for (uint_t c = 0; c < count && error == 0; c++)
+		error = spa_rebalance_guid(spa, guids[c]);
+	kmem_free(guids, nchildren * sizeof (uint64_t));
 	if (count == 0)
-		return (ENOENT);
-	return (lasterror);
+		return (SET_ERROR(ENOENT));
+	return (error);
 }
 
 static int
 spa_check_start_contract(void *arg, dmu_tx_t *tx)
 {
-	vdev_t *lvd = (vdev_t *)arg;
-	vdev_t *tvd = lvd->vdev_top;
-	spa_t *spa = tvd->vdev_spa;
-	if (!vdev_is_anyraid(tvd))
+	spa_relocate_arg_t *sra = arg;
+	spa_t *spa = dmu_tx_pool(tx)->dp_spa;
+	vdev_t *tvd = spa_lookup_by_guid(spa, sra->sra_vdev_guid, B_FALSE);
+	vdev_t *lvd = spa_lookup_by_guid(spa, sra->sra_leaf_guid, B_FALSE);
+	if (tvd == NULL || lvd == NULL)
+		return (SET_ERROR(ENOENT));
+	if (!vdev_is_anyraid(tvd) || tvd != tvd->vdev_top)
 		return (SET_ERROR(EINVAL));
+	if (lvd->vdev_top != tvd)
+		return (SET_ERROR(ENXIO));
 	if (vdev_anyraid_relocate_status(tvd)->var_state == ARS_SCANNING ||
 	    vdev_anyraid_relocate_status(tvd)->var_state == ARS_SCRUBBING)
 		return (SET_ERROR(EALREADY));
@@ -12864,32 +12896,57 @@ spa_check_start_contract(void *arg, dmu_tx_t *tx)
 static void
 spa_sync_start_contract(void *arg, dmu_tx_t *tx)
 {
-	vdev_t *lvd = (vdev_t *)arg;
-	vdev_t *tvd = lvd->vdev_top;
-	ASSERT(vdev_is_anyraid(tvd));
+	spa_relocate_arg_t *sra = arg;
+	spa_t *spa = dmu_tx_pool(tx)->dp_spa;
+	vdev_t *tvd = spa_lookup_by_guid(spa, sra->sra_vdev_guid, B_FALSE);
+	VERIFY(tvd != NULL && vdev_is_anyraid(tvd));
 	vdev_anyraid_setup_contract(tvd, tx);
 }
 
 int
 spa_contract_vdev(spa_t *spa, uint64_t anyraid_vdev, uint64_t leaf_vdev)
 {
+	spa_relocate_arg_t sra = {
+		.sra_vdev_guid = anyraid_vdev,
+		.sra_leaf_guid = leaf_vdev,
+	};
+
+	/* Keeps out contraction completion and other vdev changes. */
+	mutex_enter(&spa->spa_vdev_top_lock);
+	spa_config_enter(spa, SCL_VDEV, FTAG, RW_READER);
 	vdev_t *avd = spa_lookup_by_guid(spa, anyraid_vdev, B_FALSE);
 	vdev_t *lvd = spa_lookup_by_guid(spa, leaf_vdev, B_FALSE);
+	int error = 0;
+	metaslab_t **mss = NULL;
+	uint64_t nms = 0;
 	if (avd == NULL || lvd == NULL)
-		return (SET_ERROR(ENOENT));
-	if (!vdev_is_anyraid(avd))
-		return (SET_ERROR(EINVAL));
-	if (lvd->vdev_top != avd)
-		return (SET_ERROR(ENXIO));
-
+		error = SET_ERROR(ENOENT);
+	else if (!vdev_is_anyraid(avd) || avd != avd->vdev_top)
+		error = SET_ERROR(EINVAL);
+	else if (lvd->vdev_top != avd)
+		error = SET_ERROR(ENXIO);
 	/*
 	 * We need one relocate task per tile on the leaf vdev.
 	 * We also need additional blocks to store metadata.
 	 */
-	uint_t blocks = ((vdev_anyraid_child_num_tiles(avd, lvd) * 32) >>
-	    SPA_OLD_MAXBLOCKSHIFT) + 6;
-	return (dsl_sync_task(spa->spa_name, spa_check_start_contract,
-	    spa_sync_start_contract, lvd, blocks, ZFS_SPACE_CHECK_NORMAL));
+	uint_t blocks = 6;
+	if (error == 0) {
+		blocks += (vdev_anyraid_child_num_tiles(avd, lvd) *
+		    sizeof (relocate_task_phys_t)) >> SPA_OLD_MAXBLOCKSHIFT;
+		if (spa->spa_anyraid_relocate == NULL)
+			mss = vdev_anyraid_contract_prepare(avd, lvd, &nms);
+	}
+	spa_config_exit(spa, SCL_VDEV, FTAG);
+	if (error == 0) {
+		if (nms != 0)
+			txg_wait_synced(spa_get_dsl(spa), 0);
+		error = dsl_sync_task(spa->spa_name, spa_check_start_contract,
+		    spa_sync_start_contract, &sra, blocks,
+		    ZFS_SPACE_CHECK_NORMAL);
+	}
+	vdev_anyraid_contract_unprepare(mss, nms);
+	mutex_exit(&spa->spa_vdev_top_lock);
+	return (error);
 }
 
 /* state manipulation functions */

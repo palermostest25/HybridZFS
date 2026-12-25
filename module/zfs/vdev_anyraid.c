@@ -1360,8 +1360,12 @@ rc_compar(const void *a, const void *b)
  * a first-fit descending algorithm seems to give optimal results for this
  * variant.
  */
+/*
+ * As calculate_asize(), with child "leaving" taken as the leaf being
+ * contracted away.
+ */
 static uint64_t
-calculate_asize(vdev_t *vd, uint64_t *num_tiles)
+calculate_asize_without(vdev_t *vd, uint64_t *num_tiles, int leaving)
 {
 	vdev_anyraid_t *va = vd->vdev_tsd;
 
@@ -1382,8 +1386,7 @@ calculate_asize(vdev_t *vd, uint64_t *num_tiles)
 	for (int c = 0; c < vd->vdev_children; c++) {
 		if (num_tiles[c] == 0) {
 			ASSERTF(vd->vdev_child[c]->vdev_open_error ||
-			    va->vd_contracting_leaf == c, "%d %d",
-			    va->vd_contracting_leaf, c);
+			    leaving == c, "%d %d", leaving, c);
 			continue;
 		}
 		struct tile_count *rc = kmem_alloc(sizeof (*rc), KM_SLEEP);
@@ -1444,6 +1447,14 @@ calculate_asize(vdev_t *vd, uint64_t *num_tiles)
 		kmem_free(node, sizeof (*node));
 	avl_destroy(&t);
 	return (count * va->vd_width * va->vd_tile_size);
+}
+
+static uint64_t
+calculate_asize(vdev_t *vd, uint64_t *num_tiles)
+{
+	vdev_anyraid_t *va = vd->vdev_tsd;
+	return (calculate_asize_without(vd, num_tiles,
+	    va->vd_contracting_leaf));
 }
 
 static int
@@ -4249,6 +4260,56 @@ vdev_anyraid_check_contract_fast(vdev_t *tvd, vdev_t *lvd)
 	}
 	rw_exit(&va->vd_lock);
 	return (free >= alloced ? 0 : SET_ERROR(ENOSPC));
+}
+
+/*
+ * A block allocated before the contraction's sync task disables the
+ * metaslabs it cuts off could still map a new tile there.  So disable them
+ * in open context first; once the caller has waited for a txg to sync, every
+ * such allocation has mapped its tile, which the check then sees.  The
+ * caller holds spa_vdev_top_lock, so the metaslabs are not freed meanwhile.
+ */
+metaslab_t **
+vdev_anyraid_contract_prepare(vdev_t *tvd, vdev_t *lvd, uint64_t *countp)
+{
+	vdev_anyraid_t *va = tvd->vdev_tsd;
+
+	ASSERT(spa_config_held(tvd->vdev_spa, SCL_VDEV, RW_READER));
+	*countp = 0;
+	if (tvd->vdev_ms_count == 0 || lvd->vdev_parent != tvd)
+		return (NULL);
+
+	uint64_t *num_tiles = kmem_zalloc(tvd->vdev_children *
+	    sizeof (*num_tiles), KM_SLEEP);
+	rw_enter(&va->vd_lock, RW_READER);
+	for (int c = 0; c < tvd->vdev_children; c++)
+		num_tiles[c] = va->vd_children[c]->van_capacity;
+	num_tiles[lvd->vdev_id] = 0;
+	uint64_t asize = calculate_asize_without(tvd, num_tiles,
+	    (int)lvd->vdev_id);
+	rw_exit(&va->vd_lock);
+	kmem_free(num_tiles, tvd->vdev_children * sizeof (*num_tiles));
+
+	uint64_t start = MIN(asize >> tvd->vdev_ms_shift, tvd->vdev_ms_count);
+	uint64_t count = tvd->vdev_ms_count - start;
+	if (count == 0)
+		return (NULL);
+	metaslab_t **mss = kmem_alloc(count * sizeof (*mss), KM_SLEEP);
+	for (uint64_t m = 0; m < count; m++) {
+		mss[m] = tvd->vdev_ms[start + m];
+		metaslab_disable_nowait(mss[m]);
+	}
+	*countp = count;
+	return (mss);
+}
+
+void
+vdev_anyraid_contract_unprepare(metaslab_t **mss, uint64_t count)
+{
+	for (uint64_t m = 0; m < count; m++)
+		metaslab_enable(mss[m], B_FALSE, B_FALSE);
+	if (count != 0)
+		kmem_free(mss, count * sizeof (*mss));
 }
 
 int

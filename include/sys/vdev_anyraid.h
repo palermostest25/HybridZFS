@@ -121,6 +121,9 @@ uint64_t vdev_anyraid_child_capacity(vdev_t *vd, vdev_t *cvd);
 int spa_anyraid_relocate_get_stats(spa_t *spa,
     pool_anyraid_relocate_stat_t *pars);
 int vdev_anyraid_check_contract(vdev_t *tvd, vdev_t *lvd, dmu_tx_t *tx);
+struct metaslab **vdev_anyraid_contract_prepare(vdev_t *tvd, vdev_t *lvd,
+    uint64_t *countp);
+void vdev_anyraid_contract_unprepare(struct metaslab **mss, uint64_t count);
 void vdev_anyraid_setup_contract(vdev_t *tvd, dmu_tx_t *tx);
 void vdev_anyraid_compact_children(vdev_t *vd);
 int vdev_anyraid_load(vdev_t *vd);
