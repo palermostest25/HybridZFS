@@ -1006,8 +1006,12 @@ dsl_scan_setup_sync(void *arg, dmu_tx_t *tx)
 	} else {
 		scn->scn_phys.scn_max_txg = setup_sync_arg->txgend;
 	}
-	scn->scn_done = setup_sync_arg->done;
-	scn->scn_done_arg = setup_sync_arg->done_arg;
+	/* A pending completion callback stays until some scan completes. */
+	if (setup_sync_arg->done != NULL) {
+		ASSERT0P(scn->scn_done);
+		scn->scn_done = setup_sync_arg->done;
+		scn->scn_done_arg = setup_sync_arg->done_arg;
+	}
 	scn->scn_phys.scn_ddt_class_max = DDT_CLASSES - 1; /* the entire DDT */
 	scn->scn_phys.scn_start_time = gethrestime_sec();
 	scn->scn_phys.scn_errors = 0;
@@ -1126,7 +1130,7 @@ dsl_scan(dsl_pool_t *dp, pool_scan_func_t func, uint64_t txgstart,
 {
 	spa_t *spa = dp->dp_spa;
 	dsl_scan_t *scn = dp->dp_scan;
-	setup_sync_arg_t setup_sync_arg;
+	setup_sync_arg_t setup_sync_arg = { 0 };
 
 	if (func != POOL_SCAN_SCRUB && (txgstart != 0 || txgend != 0)) {
 		return (EINVAL);
@@ -1306,8 +1310,22 @@ dsl_scan_done(dsl_scan_t *scn, boolean_t complete, dmu_tx_t *tx)
 		}
 	}
 
-	if (scn->scn_done)
-		scn->scn_done(spa, tx, scn->scn_done_arg);
+	/*
+	 * The completion callback runs once.  A scan that replaced the one
+	 * set up after an anyraid relocation (a resilver, say) completes the
+	 * relocation in its place.
+	 */
+	dsl_scan_done_func_t *done = scn->scn_done;
+	void *done_arg = scn->scn_done_arg;
+	scn->scn_done = NULL;
+	scn->scn_done_arg = NULL;
+	if (done == NULL && spa->spa_anyraid_relocate != NULL &&
+	    spa->spa_anyraid_relocate->var_state == ARS_SCRUBBING) {
+		done = anyraid_setup_scan_done(spa,
+		    spa->spa_anyraid_relocate->var_vd, &done_arg);
+	}
+	if (done != NULL)
+		done(spa, tx, done_arg);
 
 	if (DSL_SCAN_IS_SCRUB_RESILVER(scn)) {
 		spa->spa_scrub_active = B_FALSE;
