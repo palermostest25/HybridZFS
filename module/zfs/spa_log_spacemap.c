@@ -1270,6 +1270,13 @@ spa_ld_log_sm_cb(space_map_entry_t *sme, void *arg)
 	if (!vdev_is_concrete(vd))
 		return (0);
 
+	/*
+	 * An AnyRAID contraction may have cut empty metaslabs off the end
+	 * of the vdev after this entry was logged.
+	 */
+	if ((offset >> vd->vdev_ms_shift) >= vd->vdev_ms_count)
+		return (0);
+
 	metaslab_t *ms = vd->vdev_ms[offset >> vd->vdev_ms_shift];
 	ASSERT(!ms->ms_loaded);
 

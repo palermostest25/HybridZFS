@@ -614,6 +614,9 @@ spacemap_check_sm_log_cb(spa_t *spa, space_map_entry_t *sme,
 	if (vdev_id != mv->mv_vdid)
 		return (0);
 
+	/* metaslab cut off by an AnyRAID contraction */
+	if ((offset >> vd->vdev_ms_shift) >= vd->vdev_ms_count)
+		return (0);
 	metaslab_t *ms = vd->vdev_ms[offset >> vd->vdev_ms_shift];
 	if (ms->ms_id != mv->mv_msid)
 		return (0);
@@ -7539,6 +7542,9 @@ count_unflushed_space_cb(spa_t *spa, space_map_entry_t *sme,
 	if (!vdev_is_concrete(vd))
 		return (0);
 
+	/* metaslab cut off by an AnyRAID contraction */
+	if ((offset >> vd->vdev_ms_shift) >= vd->vdev_ms_count)
+		return (0);
 	metaslab_t *ms = vd->vdev_ms[offset >> vd->vdev_ms_shift];
 	ASSERT(sme->sme_type == SM_ALLOC || sme->sme_type == SM_FREE);
 
@@ -7580,6 +7586,9 @@ load_unflushed_cb(spa_t *spa, space_map_entry_t *sme, uint64_t txg, void *arg)
 	if (!vdev_is_concrete(vd))
 		return (0);
 
+	/* metaslab cut off by an AnyRAID contraction */
+	if ((offset >> vd->vdev_ms_shift) >= vd->vdev_ms_count)
+		return (0);
 	metaslab_t *ms = vd->vdev_ms[offset >> vd->vdev_ms_shift];
 
 	ASSERT(sme->sme_type == SM_ALLOC || sme->sme_type == SM_FREE);
@@ -9577,6 +9586,9 @@ log_spacemap_obsolete_stats_cb(spa_t *spa, space_map_entry_t *sme,
 	if (!vdev_is_concrete(vd))
 		return (0);
 
+	/* metaslab cut off by an AnyRAID contraction */
+	if ((offset >> vd->vdev_ms_shift) >= vd->vdev_ms_count)
+		return (0);
 	metaslab_t *ms = vd->vdev_ms[offset >> vd->vdev_ms_shift];
 	ASSERT(sme->sme_type == SM_ALLOC || sme->sme_type == SM_FREE);
 

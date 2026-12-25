@@ -10030,6 +10030,56 @@ spa_anyraid_relocate_feature_decr(void *arg, dmu_tx_t *tx)
 	    SPA_FEATURE_ANYRAID_RELOCATE, tx);
 }
 
+typedef struct spa_anyraid_shrink_arg {
+	uint64_t sas_vdev_id;
+	uint64_t sas_start;
+	uint64_t sas_end;
+} spa_anyraid_shrink_arg_t;
+
+/*
+ * A contraction cut the metaslabs from sas_start to sas_end off the end of
+ * the vdev.  They were empty; free their space maps and clear their entries
+ * in the metaslab array and the flush data, so that a later expansion of the
+ * vdev starts those metaslabs afresh.
+ */
+static void
+spa_anyraid_shrink_sync(void *arg, dmu_tx_t *tx)
+{
+	spa_anyraid_shrink_arg_t *sas = arg;
+	spa_t *spa = dmu_tx_pool(tx)->dp_spa;
+	objset_t *mos = spa_meta_objset(spa);
+	vdev_t *vd = vdev_lookup_top(spa, sas->sas_vdev_id);
+
+	if (vd == NULL || vd->vdev_ms_array == 0)
+		goto out;
+
+	uint64_t flush_obj = 0;
+	if (vd->vdev_top_zap != 0 && zap_lookup(mos, vd->vdev_top_zap,
+	    VDEV_TOP_ZAP_MS_UNFLUSHED_PHYS_TXGS, sizeof (uint64_t), 1,
+	    &flush_obj) != 0)
+		flush_obj = 0;
+
+	for (uint64_t m = sas->sas_start; m < sas->sas_end; m++) {
+		uint64_t smobj = 0;
+		int err = dmu_read(mos, vd->vdev_ms_array,
+		    m * sizeof (uint64_t), sizeof (uint64_t), &smobj,
+		    DMU_READ_PREFETCH);
+		if (err != 0 || smobj == 0)
+			continue;
+		space_map_free_obj(mos, smobj, tx);
+		smobj = 0;
+		dmu_write(mos, vd->vdev_ms_array, m * sizeof (uint64_t),
+		    sizeof (uint64_t), &smobj, tx, DMU_READ_NO_PREFETCH);
+		if (flush_obj != 0) {
+			metaslab_unflushed_phys_t entry = { 0 };
+			dmu_write(mos, flush_obj, m * sizeof (entry),
+			    sizeof (entry), &entry, tx, DMU_READ_NO_PREFETCH);
+		}
+	}
+out:
+	kmem_free(sas, sizeof (*sas));
+}
+
 static void
 spa_vdev_contraction_done(spa_t *spa)
 {
@@ -10122,10 +10172,22 @@ spa_vdev_contraction_done(spa_t *spa)
 	/* hang on to the spa before we release the lock */
 	spa_open_ref(spa, FTAG);
 
+	uint64_t old_ms_count = avd->vdev_ms_count;
 	avd->vdev_shrinking = B_TRUE;
 	vdev_reopen(avd);
 	vdev_metaslab_init(avd, txg);
 	avd->vdev_shrinking = B_FALSE;
+	if (avd->vdev_ms_count < old_ms_count) {
+		spa_anyraid_shrink_arg_t *sas = kmem_alloc(sizeof (*sas),
+		    KM_SLEEP);
+		sas->sas_vdev_id = avd->vdev_id;
+		sas->sas_start = avd->vdev_ms_count;
+		sas->sas_end = old_ms_count;
+		tx = dmu_tx_create_assigned(spa->spa_dsl_pool, txg);
+		dsl_sync_task_nowait(spa->spa_dsl_pool,
+		    spa_anyraid_shrink_sync, sas, tx);
+		dmu_tx_commit(tx);
+	}
 	VERIFY0(spa_vdev_exit(spa, lvd, txg, 0)); // TODO
 
 	spa_history_log_internal(spa, "detach", NULL,
