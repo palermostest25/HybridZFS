@@ -80,6 +80,7 @@ typedef struct anyraid_move_arg {
 	uint64_t		ama_txg;
 	uint64_t		ama_size;
 	uint32_t		ama_tid;
+	uint64_t		ama_dtl_gen; /* var_dtl_gen when it began */
 } anyraid_move_arg_t;
 
 typedef struct relocate_phys {
@@ -163,6 +164,7 @@ _Static_assert(sizeof (relocate_task_phys_t) == 32,
 #define	VDEV_ANYRAID_HEADER_DISK_SIZES	"sizes"
 #define	VDEV_ANYRAID_HEADER_RELOC_STATE	"state"
 #define	VDEV_ANYRAID_HEADER_CUR_TASK	"cur_task"
+#define	VDEV_ANYRAID_HEADER_RELOC_START	"reloc_start"
 #define	VDEV_ANYRAID_HEADER_CONTRACTING_LEAF	"contracting_leaf"
 
 #define	VART_TILE		"tile"

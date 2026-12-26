@@ -101,6 +101,7 @@ my $tagged_patterns = q(
 	etc/init.d/zfs-zed.in
 	etc/zfs/zfs-functions.in
 	scripts/objtool-wrapper.in
+	tools/hybridzfs-lab/*
 
 	# Misc items that have clear licensing info but aren't easily matched,
 	# or are the first of a class that we aren't ready to match yet.
@@ -121,6 +122,7 @@ my $untagged_patterns = q(
 	# from this list.
 
 	cmd/zed/zed.d/*.sh
+	tools/hybridzfs-lab/README.md
 	cmd/zpool/zpool.d/*
 
 	contrib/coverity/model.c
@@ -298,6 +300,10 @@ END_CDDL
 # File patterns that are not expected to have license boilerplate at all.
 # These are limited to certain build files.
 my $boilerplate_exclude_patterns = q(
+	# HybridZFS additions carry the tag only
+	contrib/hybridzfs-pve/*
+	tools/hybridzfs-lab/*
+
 	autogen.sh
 	Makefile.am
 	*/Makefile.am

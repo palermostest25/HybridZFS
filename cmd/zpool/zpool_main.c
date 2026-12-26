@@ -283,6 +283,14 @@ static const char *vdev_rebuild_state_str[] = {
 	"COMPLETE"
 };
 
+static const char *anyraid_relocate_state_str[] = {
+	"NONE",
+	"SCANNING",
+	"SCRUBBING",
+	"CONTRACTING",
+	"FINISHED"
+};
+
 static const char *checkpoint_state_str[] = {
 	"NONE",
 	"EXISTS",
@@ -10749,23 +10757,38 @@ print_raidz_expand_status(zpool_handle_t *zhp, pool_raidz_expand_stat_t *pres)
 }
 
 /*
+ * Fetch the anyraid relocation statistics.  An older kernel module reports
+ * fewer fields; the missing ones read as zero.
+ */
+static boolean_t
+get_anyraid_relocate_stats(nvlist_t *nvroot, pool_anyraid_relocate_stat_t *pars)
+{
+	uint64_t *vals;
+	uint_t c;
+
+	memset(pars, 0, sizeof (*pars));
+	if (nvlist_lookup_uint64_array(nvroot,
+	    ZPOOL_CONFIG_ANYRAID_RELOCATE_STATS, &vals, &c) != 0)
+		return (B_FALSE);
+	memcpy(pars, vals, MIN(c * sizeof (uint64_t), sizeof (*pars)));
+	return (pars->pars_state != ARS_NONE);
+}
+
+/*
  * Print out detailed anyraid rebalance status.
  */
 static void
-print_anyraid_rebalance_status(zpool_handle_t *zhp,
-    pool_anyraid_relocate_stat_t *pars)
+print_anyraid_rebalance_status(zpool_handle_t *zhp, nvlist_t *nvroot)
 {
+	pool_anyraid_relocate_stat_t stats, *pars = &stats;
 	char copied_buf[7];
 
-	if (pars == NULL || pars->pars_state == ARS_NONE)
+	if (!get_anyraid_relocate_stats(nvroot, pars))
 		return;
 
 	/*
 	 * Determine name of vdev.
 	 */
-	nvlist_t *config = zpool_get_config(zhp, NULL);
-	nvlist_t *nvroot = fnvlist_lookup_nvlist(config,
-	    ZPOOL_CONFIG_VDEV_TREE);
 	nvlist_t **child;
 	uint_t children;
 	verify(nvlist_lookup_nvlist_array(nvroot, ZPOOL_CONFIG_CHILDREN,
@@ -10773,7 +10796,8 @@ print_anyraid_rebalance_status(zpool_handle_t *zhp,
 	assert(pars->pars_relocating_vdev < children);
 
 	printf("  ");
-	printf_color(ANSI_BOLD, "rebalance:");
+	printf_color(ANSI_BOLD, pars->pars_contracting ? "contract:" :
+	    "rebalance:");
 	printf(" ");
 
 	time_t start = pars->pars_start_time;
@@ -10782,49 +10806,30 @@ print_anyraid_rebalance_status(zpool_handle_t *zhp,
 	    zpool_vdev_name(g_zfs, zhp, child[pars->pars_relocating_vdev], 0);
 	zfs_nicenum(pars->pars_moved, copied_buf, sizeof (copied_buf));
 
-	/*
-	 * Expansion is finished or canceled.
-	 */
 	if (pars->pars_state == ARS_FINISHED) {
 		char time_buf[32];
-		secs_to_dhms(end - start, time_buf);
+		secs_to_dhms(end > start ? end - start : 0, time_buf);
 
-		(void) printf("rebalanced %s-%u moved %s in %s, "
-		    "on %s", vname, (int)pars->pars_relocating_vdev,
-		    copied_buf, time_buf, ctime((time_t *)&end));
+		(void) printf("%s %s-%u moved %s in %s, on %s",
+		    pars->pars_contracting ? "contracted" : "rebalanced",
+		    vname, (int)pars->pars_relocating_vdev,
+		    copied_buf, time_buf, ctime(&end));
 	} else {
-		char examined_buf[7], total_buf[7], rate_buf[7];
-		uint64_t copied, total, elapsed, rate, secs_left;
-		double fraction_done;
-
-		/*
-		 * Expansion is in progress.
-		 */
-		(void) printf(
-		    "rebalance of %s-%u in progress since %s",
+		char rate_buf[7];
+		(void) printf("%s of %s-%u in progress since %s",
+		    pars->pars_contracting ? "contraction" : "rebalance",
 		    vname, (int)pars->pars_relocating_vdev, ctime(&start));
 
-		copied = pars->pars_moved > 0 ? pars->pars_moved : 1;
-		total = pars->pars_to_move;
-		fraction_done = (double)copied / total;
-
-		/* elapsed time for this pass */
-		elapsed = time(NULL) - pars->pars_start_time;
-		elapsed = elapsed > 0 ? elapsed : 1;
-		rate = copied / elapsed;
-		rate = rate > 0 ? rate : 1;
-		secs_left = (total - copied) / rate;
-
-		zfs_nicenum(copied, examined_buf, sizeof (examined_buf));
-		zfs_nicenum(total, total_buf, sizeof (total_buf));
-		zfs_nicenum(rate, rate_buf, sizeof (rate_buf));
-
-		/*
-		 * do not print estimated time if hours_left is more than
-		 * 30 days
-		 */
-		(void) printf("\t%s / %s copied at %s/s, %.2f%% done",
-		    examined_buf, total_buf, rate_buf, 100 * fraction_done);
+		uint64_t elapsed = MAX(time(NULL) - start, 1);
+		zfs_nicenum(pars->pars_moved / elapsed, rate_buf,
+		    sizeof (rate_buf));
+		(void) printf("\t%s copied", copied_buf);
+		if (pars->pars_state == ARS_SCANNING)
+			(void) printf(" at %s/s", rate_buf);
+		(void) printf(", %llu of %llu tiles, %.2f%% done",
+		    (u_longlong_t)pars->pars_tiles_moved,
+		    (u_longlong_t)pars->pars_tiles,
+		    (double)pars->pars_progress / 100);
 		if (pars->pars_state == ARS_SCRUBBING) {
 			(void) printf(", waiting for scrub to "
 			    "complete\n");
@@ -10833,16 +10838,72 @@ print_anyraid_rebalance_status(zpool_handle_t *zhp,
 		} else if (pars->pars_waiting_for_resilver) {
 			(void) printf(", paused for resilver or "
 			    "clear\n");
-		} else if (secs_left < (30 * 24 * 3600)) {
-			char time_buf[32];
-			secs_to_dhms(secs_left, time_buf);
-			(void) printf(", %s to go\n", time_buf);
+		} else if (pars->pars_progress == 0) {
+			(void) printf("\n");
 		} else {
-			(void) printf(
-			    ", (copy is slow, no estimated time)\n");
+			/*
+			 * do not print estimated time if it is more than
+			 * 30 days
+			 */
+			uint64_t secs_left = elapsed *
+			    (10000 - pars->pars_progress) /
+			    pars->pars_progress;
+			if (secs_left < (30 * 24 * 3600)) {
+				char time_buf[32];
+				secs_to_dhms(secs_left, time_buf);
+				(void) printf(", %s to go\n", time_buf);
+			} else {
+				(void) printf(", (copy is slow, no "
+				    "estimated time)\n");
+			}
 		}
 	}
 	free(vname);
+}
+
+static void
+anyraid_relocate_status_nvlist(zpool_handle_t *zhp, status_cbdata_t *cb,
+    nvlist_t *nvroot, nvlist_t *item)
+{
+	pool_anyraid_relocate_stat_t pars;
+	nvlist_t **child;
+	uint_t children;
+
+	if (!get_anyraid_relocate_stats(nvroot, &pars))
+		return;
+	verify(nvlist_lookup_nvlist_array(nvroot, ZPOOL_CONFIG_CHILDREN,
+	    &child, &children) == 0);
+	assert(pars.pars_relocating_vdev < children);
+
+	nvlist_t *nv = fnvlist_alloc();
+	char *name = zpool_vdev_name(g_zfs, zhp,
+	    child[pars.pars_relocating_vdev], cb->cb_name_flags);
+	fill_vdev_info(nv, zhp, name, B_FALSE, cb->cb_json_as_int);
+	fnvlist_add_string(nv, "state", pars.pars_state < ARS_NUM_STATES ?
+	    anyraid_relocate_state_str[pars.pars_state] : "UNKNOWN");
+	fnvlist_add_string(nv, "operation",
+	    pars.pars_contracting ? "contract" : "rebalance");
+	nice_num_str_nvlist(nv, "relocating_vdev", pars.pars_relocating_vdev,
+	    B_TRUE, cb->cb_json_as_int, ZFS_NICENUM_1024);
+	nice_num_str_nvlist(nv, "start_time", pars.pars_start_time,
+	    cb->cb_literal, cb->cb_json_as_int, ZFS_NICE_TIMESTAMP);
+	nice_num_str_nvlist(nv, "end_time", pars.pars_end_time,
+	    cb->cb_literal, cb->cb_json_as_int, ZFS_NICE_TIMESTAMP);
+	nice_num_str_nvlist(nv, "moved", pars.pars_moved,
+	    cb->cb_literal, cb->cb_json_as_int, ZFS_NICENUM_BYTES);
+	nice_num_str_nvlist(nv, "tiles", pars.pars_tiles,
+	    B_TRUE, cb->cb_json_as_int, ZFS_NICENUM_1024);
+	nice_num_str_nvlist(nv, "tiles_moved", pars.pars_tiles_moved,
+	    B_TRUE, cb->cb_json_as_int, ZFS_NICENUM_1024);
+	/* In 1/10000 of the copy. */
+	nice_num_str_nvlist(nv, "progress", pars.pars_progress,
+	    B_TRUE, cb->cb_json_as_int, ZFS_NICENUM_1024);
+	nice_num_str_nvlist(nv, "waiting_for_resilver",
+	    pars.pars_waiting_for_resilver, B_TRUE, cb->cb_json_as_int,
+	    ZFS_NICENUM_1024);
+	fnvlist_add_nvlist(item, ZPOOL_CONFIG_ANYRAID_RELOCATE_STATS, nv);
+	fnvlist_free(nv);
+	free(name);
 }
 
 static void
@@ -11559,6 +11620,7 @@ status_callback_json(zpool_handle_t *zhp, void *data)
 		checkpoint_status_nvlist(nvroot, cbp, item);
 		condense_status_nvlist(nvroot, cbp, item);
 		raidz_expand_status_nvlist(zhp, cbp, nvroot, item);
+		anyraid_relocate_status_nvlist(zhp, cbp, nvroot, item);
 		vdev_stats_nvlist(zhp, cbp, nvroot, 0, B_FALSE, NULL, vds);
 		if (cbp->cb_flat_vdevs) {
 			class_vdevs_nvlist(zhp, cbp, nvroot,
@@ -11714,11 +11776,7 @@ status_callback(zpool_handle_t *zhp, void *data)
 		nvlist_lookup_nvlist(nvroot, ZPOOL_CONFIG_CONDENSE_STATS, &cnv);
 		print_condense_status(cnv);
 
-		pool_anyraid_relocate_stat_t *pars = NULL;
-		(void) nvlist_lookup_uint64_array(nvroot,
-		    ZPOOL_CONFIG_ANYRAID_RELOCATE_STATS, (uint64_t **)&pars,
-		    &c);
-		print_anyraid_rebalance_status(zhp, pars);
+		print_anyraid_rebalance_status(zhp, nvroot);
 
 		cbp->cb_namewidth = max_width(zhp, nvroot, 0, 0,
 		    cbp->cb_name_flags | VDEV_NAME_TYPE_ID);

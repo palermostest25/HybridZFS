@@ -66,7 +66,9 @@ log_must zpool attach $TESTPOOL anymirror1-0 $TEST_BASE_DIR/vdev_file.5
 log_must file_write -o create -b 1048576 -c 240 -d 'R' -f /$TESTPOOL/f2
 
 
-log_must zpool rebalance $TESTPOOL anymirror1-0
+# Vdevs can be given by GUID as well as by name.
+guid=$(zpool get -Hp -o value guid $TESTPOOL anymirror1-0)
+log_must zpool rebalance $TESTPOOL $guid
 cap=$(zpool get -Hp -o value size $TESTPOOL)
 [[ "$cap" -eq $((26 * 64 * 1024 * 1024)) ]] || \
 	log_fail "Incorrect space for anyraid vdev: $cap"

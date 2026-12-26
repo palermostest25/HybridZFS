@@ -57,12 +57,16 @@ typedef struct vdev_anyraid_relocate {
 	anyraid_relocate_state_t var_state;
 	uint64_t	var_start_time;
 	uint64_t	var_end_time;
+	uint64_t	var_tasks;	/* number of tiles to move */
+	boolean_t	var_contracting;
 	uint64_t	var_bytes_copied;
 	uint64_t	var_outstanding_bytes;
 
 	uint64_t	var_failed_offset;
 	uint64_t	var_failed_task;
 	boolean_t	var_waiting_for_resilver;
+	uint64_t	var_dtl_gen;	/* counts DTL reassessments */
+	uint64_t	var_failed_dtl_gen; /* when a failed copy began */
 	uint64_t	var_offset_pertxg[TXG_SIZE];
 	uint64_t	var_task_pertxg[TXG_SIZE];
 	uint64_t	var_bytes_copied_pertxg[TXG_SIZE];

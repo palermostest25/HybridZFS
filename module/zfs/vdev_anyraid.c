@@ -894,7 +894,8 @@ bad:
 static void
 anyraid_apply_relocate(vdev_t *vd, uint32_t state, int32_t leaf,
     boolean_t have_task, const vdev_anyraid_relocate_task_t *task,
-    uint64_t offset, uint32_t tasknum, int32_t *child_capacities)
+    uint64_t offset, uint32_t tasknum, uint64_t start_time,
+    int32_t *child_capacities)
 {
 	vdev_anyraid_t *va = vd->vdev_tsd;
 	spa_t *spa = vd->vdev_spa;
@@ -910,9 +911,10 @@ anyraid_apply_relocate(vdev_t *vd, uint32_t state, int32_t leaf,
 	ASSERT(list_is_empty(&var->var_done_list));
 	var->var_state = state;
 	var->var_vd = vd->vdev_id;
-	/* The start time is not kept on disk; count from this import. */
-	if (state != ARS_FINISHED && var->var_start_time == 0)
-		var->var_start_time = gethrestime_sec();
+	var->var_contracting = (leaf != -1);
+	/* Without a recorded start time, count from this import. */
+	var->var_start_time = start_time != 0 ? start_time :
+	    gethrestime_sec();
 	spa->spa_anyraid_relocate = var;
 	if (state == ARS_CONTRACTING)
 		spa_async_request(spa, SPA_ASYNC_CONTRACTION_DONE);
@@ -1034,6 +1036,11 @@ loop:
 		header = AVL_NEXT(&t, header);
 		goto loop;
 	}
+
+	/* Only used for reporting, so a missing value is not an error. */
+	uint64_t rstart = 0;
+	(void) nvlist_lookup_uint64(nvl, VDEV_ANYRAID_HEADER_RELOC_START,
+	    &rstart);
 
 	va->vd_last_map = mapping;
 	*child_capacities = kmem_alloc(sizeof (**child_capacities) * count,
@@ -1190,7 +1197,7 @@ loop:
 		goto loop;
 	}
 	anyraid_apply_relocate(vd, rstate, cleaf, have_task, &rtask,
-	    roffset, rtasknum, *child_capacities);
+	    roffset, rtasknum, rstart, *child_capacities);
 
 	/*
 	 * Now that we have the tile map read in, we have to reopen the
@@ -1504,15 +1511,17 @@ vdev_anyraid_open(vdev_t *vd, uint64_t *asize, uint64_t *max_asize,
 		if (error)
 			return (error);
 	} else {
+		/*
+		 * A new vdev has no capacity recorded for a child that failed
+		 * to open, and vdev_create() needs every child anyway.  Only
+		 * a child that failed because of its size (EOVERFLOW) is left
+		 * for the size check to report by name.
+		 */
+		if (numerrors != 0 && lasterror != EOVERFLOW)
+			return (lasterror);
 		int error = anyraid_calculate_size(vd);
 		if (error != 0)
 			return (error);
-		/*
-		 * A new vdev has no capacity recorded for a child that failed
-		 * to open, and vdev_create() needs every child anyway.  Those
-		 * that failed before their size was known are reported as too
-		 * small above.
-		 */
 		if (numerrors != 0)
 			return (lasterror);
 	}
@@ -2373,6 +2382,8 @@ anyraid_header_add_relocate(vdev_anyraid_t *va, nvlist_t *header)
 		return;
 	fnvlist_add_uint32(header, VDEV_ANYRAID_HEADER_RELOC_STATE,
 	    (uint32_t)var->var_state);
+	fnvlist_add_uint64(header, VDEV_ANYRAID_HEADER_RELOC_START,
+	    var->var_start_time);
 	if (va->vd_contracting_leaf != -1) {
 		fnvlist_add_uint32(header,
 		    VDEV_ANYRAID_HEADER_CONTRACTING_LEAF,
@@ -2870,7 +2881,7 @@ tasklist_write(spa_t *spa, vdev_anyraid_relocate_t *var, dmu_tx_t *tx)
 
 	const size_t per_chunk = SPA_OLD_MAXBLOCKSIZE /
 	    sizeof (relocate_task_phys_t);
-	relocate_task_phys_t *buf = kmem_alloc(SPA_OLD_MAXBLOCKSIZE, KM_SLEEP);
+	relocate_task_phys_t *buf = vmem_alloc(SPA_OLD_MAXBLOCKSIZE, KM_SLEEP);
 	size_t count = 0;
 	uint64_t chunk = 0;
 	list_t *ls[2] = { &var->var_done_list, &var->var_list };
@@ -2898,7 +2909,7 @@ tasklist_write(spa_t *spa, vdev_anyraid_relocate_t *var, dmu_tx_t *tx)
 		dmu_write(mos, obj, chunk * SPA_OLD_MAXBLOCKSIZE,
 		    count * sizeof (*buf), buf, tx, DMU_READ_NO_PREFETCH);
 	}
-	kmem_free(buf, SPA_OLD_MAXBLOCKSIZE);
+	vmem_free(buf, SPA_OLD_MAXBLOCKSIZE);
 
 	dmu_buf_t *dbp;
 	VERIFY0(dmu_bonus_hold(mos, obj, FTAG, &dbp));
@@ -2906,6 +2917,7 @@ tasklist_write(spa_t *spa, vdev_anyraid_relocate_t *var, dmu_tx_t *tx)
 	relocate_phys_t *rp = dbp->db_data;
 	dmu_buf_will_dirty(dbp, tx);
 	rp->rp_total = total_count;
+	var->var_tasks = total_count;
 	rp->rp_done = done_count;
 	dmu_buf_rele(dbp, FTAG);
 }
@@ -3073,6 +3085,7 @@ tasklist_read(vdev_t *vd)
 	mutex_enter(&var->var_lock);
 	ASSERT0(var->var_object);
 	var->var_object = object;
+	var->var_tasks = total;
 	/*
 	 * The task recorded in the map header only carried the progress;
 	 * the task list is read in full here.
@@ -3084,7 +3097,7 @@ tasklist_read(vdev_t *vd)
 
 	const size_t per_chunk = SPA_OLD_MAXBLOCKSIZE /
 	    sizeof (relocate_task_phys_t);
-	relocate_task_phys_t *buf = kmem_alloc(SPA_OLD_MAXBLOCKSIZE, KM_SLEEP);
+	relocate_task_phys_t *buf = vmem_alloc(SPA_OLD_MAXBLOCKSIZE, KM_SLEEP);
 	for (uint64_t i = 0; i < total; i++) {
 		size_t idx = i % per_chunk;
 		if (idx == 0) {
@@ -3094,7 +3107,7 @@ tasklist_read(vdev_t *vd)
 			    i * sizeof (*buf), len, buf, DMU_READ_PREFETCH);
 			if (error) {
 				/* The task lists are freed when vd closes. */
-				kmem_free(buf, SPA_OLD_MAXBLOCKSIZE);
+				vmem_free(buf, SPA_OLD_MAXBLOCKSIZE);
 				return (error);
 			}
 		}
@@ -3108,7 +3121,7 @@ tasklist_read(vdev_t *vd)
 			zfs_dbgmsg("anyraid vdev %llu: bad relocation task "
 			    "%llu", (u_longlong_t)vd->vdev_id,
 			    (u_longlong_t)i);
-			kmem_free(buf, SPA_OLD_MAXBLOCKSIZE);
+			vmem_free(buf, SPA_OLD_MAXBLOCKSIZE);
 			return (SET_ERROR(EINVAL));
 		}
 		vdev_anyraid_relocate_task_t *vart =
@@ -3165,7 +3178,7 @@ tasklist_read(vdev_t *vd)
 		    &var->var_list, vart);
 		mutex_exit(&var->var_lock);
 	}
-	kmem_free(buf, SPA_OLD_MAXBLOCKSIZE);
+	vmem_free(buf, SPA_OLD_MAXBLOCKSIZE);
 
 disable_tail:
 	num_tiles = kmem_zalloc(sizeof (*num_tiles) * vd->vdev_children,
@@ -3452,6 +3465,8 @@ anyraid_relocate_reset(vdev_anyraid_relocate_t *var)
 	var->var_outstanding_bytes = 0;
 	var->var_end_time = 0;
 	var->var_waiting_for_resilver = B_FALSE;
+	var->var_tasks = 0;
+	var->var_contracting = B_FALSE;
 	var->var_object = 0;
 	for (int i = 0; i < TXG_SIZE; i++) {
 		var->var_offset_pertxg[i] = 0;
@@ -3684,6 +3699,8 @@ static void
 anyraid_relocate_failed(vdev_anyraid_relocate_t *var, anyraid_move_arg_t *ama)
 {
 	ASSERT(MUTEX_HELD(&var->var_lock));
+	var->var_failed_dtl_gen = MAX(var->var_failed_dtl_gen,
+	    ama->ama_dtl_gen);
 	if (ama->ama_tid < var->var_failed_task) {
 		var->var_failed_task = ama->ama_tid;
 		var->var_failed_offset = ama->ama_lr->lr_offset;
@@ -3832,6 +3849,7 @@ anyraid_relocate_impl(vdev_t *vd, vdev_anyraid_relocate_t *var,
 
 	mutex_enter(&var->var_lock);
 	var->var_outstanding_bytes += size;
+	ama->ama_dtl_gen = var->var_dtl_gen;
 	mutex_exit(&var->var_lock);
 
 	/* Allocate ABD and ZIO for each child we write. */
@@ -4138,6 +4156,7 @@ spa_anyraid_relocate_thread(void *arg, zthr_t *zthr)
 		    (long long)var->var_offset,
 		    (long long)var->var_failed_task,
 		    (long long)var->var_failed_offset);
+		mutex_enter(&var->var_lock);
 		if (var->var_failed_offset != UINT64_MAX) {
 			/*
 			 * Reset progress so that we will retry everything
@@ -4147,8 +4166,15 @@ spa_anyraid_relocate_thread(void *arg, zthr_t *zthr)
 			var->var_task = var->var_failed_task;
 			var->var_failed_offset = UINT64_MAX;
 			var->var_failed_task = UINT64_MAX;
-			var->var_waiting_for_resilver = B_TRUE;
+			/*
+			 * If the DTLs were reassessed after the failed copy
+			 * began, the resilver may be done already and nothing
+			 * else would wake us up: retry right away.
+			 */
+			var->var_waiting_for_resilver =
+			    (var->var_failed_dtl_gen == var->var_dtl_gen);
 		}
+		mutex_exit(&var->var_lock);
 	}
 }
 
@@ -4185,6 +4211,7 @@ anyraid_dtl_reassessed(vdev_t *vd)
 		if (vd->vdev_top->vdev_id == var->var_vd &&
 		    !vdev_anyraid_expand_child_replacing(vd->vdev_top)) {
 			mutex_enter(&var->var_lock);
+			var->var_dtl_gen++;
 			if (var->var_waiting_for_resilver) {
 				vdev_dbgmsg(vd, "DTL reassessed, "
 				    "continuing anyraid relocate");
@@ -4231,6 +4258,33 @@ spa_anyraid_relocate_get_stats(spa_t *spa, pool_anyraid_relocate_stat_t *pars)
 	pars->pars_moved = var->var_bytes_copied;
 	for (int i = 0; i < TXG_SIZE; i++)
 		pars->pars_moved += var->var_bytes_copied_pertxg[i];
+	pars->pars_contracting = var->var_contracting;
+	pars->pars_tiles = var->var_tasks;
+	if (var->var_state != ARS_SCANNING) {
+		pars->pars_tiles_moved = var->var_tasks;
+		pars->pars_progress = 10000;
+	} else if (var->var_tasks == 0) {
+		/* Not all of the state has been loaded yet. */
+		pars->pars_tiles_moved = 0;
+		pars->pars_progress = 0;
+	} else {
+		uint64_t part = 0;
+		uint64_t ts = ((vdev_anyraid_t *)vd->vdev_tsd)->vd_tile_size;
+		vdev_anyraid_relocate_task_t *vart =
+		    list_head(&var->var_list);
+		if (vart != NULL && vart->vart_task == var->var_task) {
+			uint64_t base = (uint64_t)vart->vart_tile * ts;
+			if (var->var_offset != UINT64_MAX &&
+			    var->var_offset > base) {
+				part = MIN(var->var_offset - base, ts) /
+				    MAX(ts / 10000, 1);
+			}
+		}
+		pars->pars_tiles_moved = MIN(var->var_task, var->var_tasks);
+		pars->pars_progress = MIN(10000,
+		    (pars->pars_tiles_moved * 10000 + MIN(part, 10000)) /
+		    var->var_tasks);
+	}
 	mutex_exit(&var->var_lock);
 
 	pars->pars_start_time = var->var_start_time;
@@ -4339,6 +4393,7 @@ vdev_anyraid_check_contract(vdev_t *tvd, vdev_t *lvd, dmu_tx_t *tx)
 	var->var_start_time = gethrestime_sec();
 	var->var_state = ARS_SCANNING;
 	var->var_vd = tvd->vdev_id;
+	var->var_contracting = B_TRUE;
 	ASSERT3S(va->vd_contracting_leaf, ==, -1);
 	va->vd_contracting_leaf = lvd->vdev_id;
 

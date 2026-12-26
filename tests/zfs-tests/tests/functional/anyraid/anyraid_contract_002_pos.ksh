@@ -90,8 +90,10 @@ log_note "DEBUG: vdev name=$vdev_name"
 # Contract the pool by removing disk 4.
 #
 log_note "DEBUG: starting contraction to remove vdev_file.4"
-log_must zpool contract $TESTPOOL $vdev_name \
-	$TEST_BASE_DIR/vdev_file.4
+vdev_guid=$(zpool get -Hp -o value guid $TESTPOOL $vdev_name)
+leaf_guid=$(zpool get -Hp -o value guid $TESTPOOL $TEST_BASE_DIR/vdev_file.4)
+log_mustnot zpool contract $TESTPOOL $leaf_guid $leaf_guid
+log_must zpool contract $TESTPOOL $vdev_guid $leaf_guid
 
 log_note "DEBUG: waiting for relocation to complete"
 log_must zpool wait -t anyraid_relocate $TESTPOOL

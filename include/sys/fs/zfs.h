@@ -1385,6 +1385,11 @@ typedef struct pool_anyraid_relocate_stat {
 	uint64_t pars_to_move; /* bytes that need to be moved */
 	uint64_t pars_moved; /* bytes moved so far */
 	uint64_t pars_waiting_for_resilver;
+	/* Not reported by older kernel modules. */
+	uint64_t pars_contracting; /* a leaf is being removed */
+	uint64_t pars_tiles; /* tiles to move */
+	uint64_t pars_tiles_moved;
+	uint64_t pars_progress; /* of the copy, in 1/10000 */
 } pool_anyraid_relocate_stat_t;
 
 typedef enum anyraid_relocate_state {

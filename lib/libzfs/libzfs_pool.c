@@ -3648,9 +3648,17 @@ zpool_vdev_online(zpool_handle_t *zhp, const char *path, int flags,
 			if (path[0] != '/') {
 				error = zfs_resolve_shortname(path, buf,
 				    sizeof (buf));
-				if (error != 0)
-					return (zfs_error(hdl, EZFS_NODEVICE,
-					    errbuf));
+				if (error != 0) {
+					/* Given by GUID: name the whole disk */
+					const char *base =
+					    strrchr(pathname, '/') + 1;
+					char *disk = zfs_strip_partition(base);
+
+					(void) snprintf(buf, sizeof (buf),
+					    "%.*s%s", (int)(base - pathname),
+					    pathname, disk);
+					free(disk);
+				}
 
 				fullpath = buf;
 			}
@@ -6454,13 +6462,31 @@ zpool_ddt_prune(zpool_handle_t *zhp, zpool_ddt_prune_unit_t unit,
 	return (0);
 }
 
-static boolean_t
-is_anyraid_name(const char *name)
+/*
+ * Resolve an anyraid vdev, given by name or GUID, to its GUID.
+ */
+static int
+zpool_anyraid_guid(zpool_handle_t *zhp, const char *name, uint64_t *guid,
+    const char *errbuf)
 {
-	return (strncmp(name, VDEV_TYPE_ANYMIRROR,
-	    strlen(VDEV_TYPE_ANYMIRROR)) == 0 ||
-	    strncmp(name, VDEV_TYPE_ANYRAIDZ,
-	    strlen(VDEV_TYPE_ANYRAIDZ)) == 0);
+	libzfs_handle_t *hdl = zhp->zpool_hdl;
+	boolean_t spare, l2cache, log;
+	const char *type;
+	nvlist_t *tgt;
+
+	tgt = zpool_find_vdev(zhp, name, &spare, &l2cache, &log);
+	if (tgt == NULL) {
+		zfs_error_aux(hdl, "no such vdev: %s", name);
+		return (zfs_error(hdl, EZFS_NODEVICE, errbuf));
+	}
+	type = fnvlist_lookup_string(tgt, ZPOOL_CONFIG_TYPE);
+	if (strcmp(type, VDEV_TYPE_ANYMIRROR) != 0 &&
+	    strcmp(type, VDEV_TYPE_ANYRAIDZ) != 0) {
+		zfs_error_aux(hdl, "%s is not an anyraid vdev", name);
+		return (zfs_error(hdl, EZFS_BADDEV, errbuf));
+	}
+	*guid = fnvlist_lookup_uint64(tgt, ZPOOL_CONFIG_GUID);
+	return (0);
 }
 
 /*
@@ -6480,14 +6506,8 @@ zpool_rebalance(zpool_handle_t *zhp, char **vdev_names, int count)
 	if (count != 0)
 		guids = zfs_alloc(hdl, sizeof (*guids) * count);
 	for (int i = 0; i < count; i++) {
-		if (!is_anyraid_name(vdev_names[i])) {
-			zfs_error_aux(hdl, "%s is not an anyraid vdev",
-			    vdev_names[i]);
-			free(guids);
-			return (zfs_error(hdl, EZFS_BADDEV, errbuf));
-		}
-		if ((ret = zpool_vdev_guid(zhp, vdev_names[i],
-		    &guids[i])) != 0) {
+		if ((ret = zpool_anyraid_guid(zhp, vdev_names[i],
+		    &guids[i], errbuf)) != 0) {
 			free(guids);
 			return (ret);
 		}
@@ -6535,12 +6555,8 @@ zpool_contract(zpool_handle_t *zhp, const char *anyraid_vdev_name,
 	(void) snprintf(errbuf, sizeof (errbuf),
 	    "cannot remove %s from %s on '%s'", leaf_vdev_name,
 	    anyraid_vdev_name, zhp->zpool_name);
-	if (!is_anyraid_name(anyraid_vdev_name)) {
-		zfs_error_aux(hdl, "%s is not an anyraid vdev",
-		    anyraid_vdev_name);
-		return (zfs_error(hdl, EZFS_BADDEV, errbuf));
-	}
-	if ((ret = zpool_vdev_guid(zhp, anyraid_vdev_name, &avd_guid)) != 0)
+	if ((ret = zpool_anyraid_guid(zhp, anyraid_vdev_name, &avd_guid,
+	    errbuf)) != 0)
 		return (ret);
 	if ((ret = zpool_vdev_guid(zhp, leaf_vdev_name, &lvd_guid)) != 0)
 		return (ret);
