@@ -3,7 +3,7 @@
 # Usage: run NAME "zfs-tests.sh args"
 # Boots a disposable TCG guest against a private copy of the build tree.
 set -euo pipefail
-S=/home/t3/HybridZFS-Lab/scratch
+S=$HOME/HybridZFS-Lab/scratch
 Z=$S/zts
 name=$1
 args=$2

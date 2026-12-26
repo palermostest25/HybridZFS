@@ -18,6 +18,8 @@ and fixes from testing.  Everything else is unchanged OpenZFS.
 
 - [docs/hybridzfs/STATUS.md](docs/hybridzfs/STATUS.md): what works, what
   was tested and the known limitations.
+- [docs/hybridzfs/PROXMOX.md](docs/hybridzfs/PROXMOX.md): Proxmox VE 9
+  with pool management, SMB and NFS shares in its web interface.
 - [docs/hybridzfs/TEST-NAS.md](docs/hybridzfs/TEST-NAS.md): installing
   the Debian packages on a disposable test machine.
 - [tools/hybridzfs-lab/](tools/hybridzfs-lab/): the build and test scripts.

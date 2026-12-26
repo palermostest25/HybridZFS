@@ -1,0 +1,5 @@
+Explanation: Keep the HybridZFS build of ZFS when Proxmox VE publishes its own.
+Explanation: Installed by hybridzfs-dkms; removed with it.
+Package: libnvpair3linux libpam-zfs libzfs7linux libzfsbootenv1linux libzfslinux-dev libzpool7linux python3-pyzfs zfs-dracut zfs-initramfs zfs-test zfs-zed zfsutils-linux
+Pin: version /\+hybrid/
+Pin-Priority: 1001

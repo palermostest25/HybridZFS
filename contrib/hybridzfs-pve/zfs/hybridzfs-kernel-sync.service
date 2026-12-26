@@ -1,0 +1,14 @@
+[Unit]
+Description=Build HybridZFS modules for installed Proxmox kernels
+Documentation=file:/usr/share/doc/hybridzfs-dkms
+After=network-online.target dkms.service
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/libexec/hybridzfs/kernel-sync --fetch-headers
+Nice=10
+TimeoutStartSec=infinity
+
+[Install]
+WantedBy=multi-user.target

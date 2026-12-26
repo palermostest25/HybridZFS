@@ -1,0 +1,37 @@
+name: Proxmox VE watch
+# Every day: does the released module still build for the kernel that
+# Proxmox VE ships, and is its pve-manager series supported?  Opens an issue
+# when not.
+on:
+  schedule:
+    - cron: '23 4 * * *'
+  workflow_dispatch:
+permissions:
+  contents: read
+  issues: write
+jobs:
+  watch:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: contrib/hybridzfs-pve
+      - name: Check in a Debian 13 container
+        id: check
+        run: |
+          docker run --rm -v "$PWD/contrib/hybridzfs-pve:/src:ro" debian:trixie \
+            bash /src/repo/watch.sh 2>&1 | tee watch.log
+          exit "${PIPESTATUS[0]}"
+      - name: Open an issue
+        if: failure() && steps.check.outcome == 'failure'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          title='HybridZFS needs an update for Proxmox VE'
+          [ "$(gh issue list --state open --search "in:title \"$title\"" --json number --jq length)" = 0 ] || exit 0
+          { grep '^RESULT' watch.log || echo 'The check did not finish.'
+            echo; echo "Log: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"; } >body
+          gh issue create --title "$title" --body-file body

@@ -1,0 +1,10 @@
+perl/PVE usr/share/perl5
+js/hybridzfs.js usr/share/pve-manager/js
+smb-config usr/libexec/hybridzfs
+smbd-hybridzfs.conf usr/lib/systemd/system/smbd.service.d
+nfs-hybridzfs.conf usr/lib/systemd/system/nfs-server.service.d
+apt-guard usr/libexec/hybridzfs
+apt-guard.conf usr/share/hybridzfs
+pve-supported usr/share/hybridzfs
+hybridzfs.sources usr/share/hybridzfs
+hybridzfs-archive-keyring.gpg usr/share/keyrings

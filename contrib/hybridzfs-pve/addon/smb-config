@@ -1,0 +1,19 @@
+#!/usr/bin/perl
+# SPDX-License-Identifier: AGPL-3.0-or-later
+#
+# Write the generated Samba configuration and make sure smb.conf includes
+# it.  Runs before every start of smbd, so that a Samba update that
+# replaces smb.conf cannot lose the shares.
+
+use strict;
+use warnings;
+
+$ENV{PATH} = '/usr/sbin:/usr/bin:/sbin:/bin';
+
+use PVE::HybridZFS::SMB;
+
+if (($ARGV[0] // '') eq '--enable') {
+    PVE::HybridZFS::SMB::change_config(sub { }, 1);
+} else {
+    PVE::HybridZFS::SMB::write_samba_config(PVE::HybridZFS::SMB::read_config());
+}

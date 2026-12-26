@@ -1,0 +1,14 @@
+#!/bin/sh
+set -e
+
+if [ "$1" = triggered ]; then
+	/usr/libexec/hybridzfs/kernel-sync || :
+	exit 0
+fi
+
+#DEBHELPER#
+
+if [ "$1" = configure ]; then
+	/usr/libexec/hybridzfs/kernel-sync || :
+fi
+exit 0

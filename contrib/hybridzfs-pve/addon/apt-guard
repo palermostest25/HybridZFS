@@ -1,0 +1,62 @@
+#!/bin/bash
+# SPDX-License-Identifier: AGPL-3.0-or-later
+#
+# APT DPkg::Pre-Install-Pkgs hook: stop an upgrade to a Proxmox VE series that
+# this HybridZFS release was not made for, before any package changes.  The
+# upgrade passes when the same run installs a HybridZFS that supports it.
+# A problem in this script never stops APT.
+
+export PATH=/usr/sbin:/usr/bin:/sbin:/bin
+SUPPORTED=${HYBRIDZFS_SUPPORTED:-/usr/share/hybridzfs/pve-supported}
+
+pve='' addon=''
+read -r line || exit 0
+[ "$line" = "VERSION 2" ] || exit 0
+# the APT configuration comes first and ends with an empty line
+while read -r line && [ -n "$line" ]; do :; done
+while read -r name _ _ new action; do
+	case "$name" in
+	pve-manager) [ "$new" = - ] || pve=$new ;;
+	hybridzfs-pve)
+		# a second line for the same package says **CONFIGURE**
+		case "$action" in *.deb | '**REMOVE**') addon=$action ;; esac ;;
+	esac
+done
+[ -n "$pve" ] || exit 0
+[ "$addon" = '**REMOVE**' ] && exit 0
+
+series() { [[ "$1" =~ ^([0-9]+)\.([0-9]+) ]] && echo $((10#${BASH_REMATCH[1]} * 1000 + 10#${BASH_REMATCH[2]})); }
+
+max=$(head -1 "$SUPPORTED" 2>/dev/null)
+case "$addon" in
+*.deb)
+	new=$(dpkg-deb --fsys-tarfile "$addon" 2>/dev/null |
+	    tar -xOf - ./usr/share/hybridzfs/pve-supported 2>/dev/null | head -1)
+	[ -n "$(series "$new")" ] && max=$new ;;
+esac
+have=$(series "$max")
+want=$(series "$pve")
+if [ -z "$have" ] || [ -z "$want" ]; then
+	echo "HybridZFS: could not check pve-manager $pve" >&2
+	exit 0
+fi
+[ "$want" -le "$have" ] && exit 0
+
+if [ "${HYBRIDZFS_ALLOW_UNSUPPORTED_PVE:-}" = 1 ]; then
+	echo "HybridZFS: installing the untested pve-manager $pve as requested" >&2
+	exit 0
+fi
+cat >&2 <<MSG
+
+HybridZFS: this update brings pve-manager $pve, but the installed HybridZFS
+supports Proxmox VE up to $max.  Nothing was changed.
+
+Wait for a HybridZFS update and upgrade again; both then go in together.
+To install the other updates now:
+
+  apt-mark hold pve-manager; apt full-upgrade; apt-mark unhold pve-manager
+
+To go ahead anyway: HYBRIDZFS_ALLOW_UNSUPPORTED_PVE=1 apt full-upgrade
+
+MSG
+exit 1

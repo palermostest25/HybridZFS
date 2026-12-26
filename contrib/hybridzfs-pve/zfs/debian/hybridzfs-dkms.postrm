@@ -1,0 +1,19 @@
+#!/bin/sh
+set -e
+
+if [ "$1" = remove ]; then
+	# Release a pin that kernel-sync set, and put the bundled modules
+	# back into the initramfs images.
+	if [ -s /var/lib/hybridzfs/pinned-kernel ] &&
+	    command -v proxmox-boot-tool >/dev/null; then
+		proxmox-boot-tool kernel unpin || :
+		proxmox-boot-tool refresh || :
+	fi
+	rm -rf /var/lib/hybridzfs
+	if command -v update-initramfs >/dev/null; then
+		env -u DPKG_MAINTSCRIPT_PACKAGE update-initramfs -u -k all || :
+	fi
+fi
+
+#DEBHELPER#
+exit 0

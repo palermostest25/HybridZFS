@@ -1,7 +1,7 @@
 #!/bin/bash
 # SPDX-License-Identifier: CDDL-1.0
 # Disposable userspace ztest campaign; all state under scratch/zt.
-cd /home/t3/HybridZFS-Lab/scratch
+cd $HOME/HybridZFS-Lab/scratch
 run() { # name args...
 	local n=$1; shift
 	local Z=$PWD/zt/$n

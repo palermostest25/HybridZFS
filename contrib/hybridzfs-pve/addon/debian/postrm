@@ -1,0 +1,30 @@
+#!/bin/sh
+set -e
+
+if [ "$1" = remove ] || [ "$1" = purge ]; then
+	# The guard is gone, and APT would fail without it.  The signing key
+	# is gone as well, so drop the repository too.
+	rm -f /etc/apt/apt.conf.d/80hybridzfs-guard \
+	    /etc/apt/sources.list.d/hybridzfs.sources
+	# Stop sharing.  Files and the list of shares are kept; the list goes
+	# when the package is purged.
+	if [ -e /etc/samba/smb.conf ]; then
+		sed -i -e '/^# Shares managed in the Proxmox VE web interface$/d' \
+		    -e '\@^include = /etc/samba/hybridzfs.conf$@d' \
+		    /etc/samba/smb.conf
+	fi
+	rm -f /etc/samba/hybridzfs.conf /etc/exports.d/hybridzfs.exports
+	if command -v exportfs >/dev/null; then
+		exportfs -ra || :
+	fi
+	if [ -d /run/systemd/system ]; then
+		systemctl daemon-reload || :
+		systemctl try-restart smbd.service || :
+	fi
+fi
+if [ "$1" = purge ]; then
+	rm -rf /etc/hybridzfs
+fi
+
+#DEBHELPER#
+exit 0

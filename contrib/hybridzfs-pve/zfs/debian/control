@@ -1,0 +1,282 @@
+Source: zfs-linux
+Section: contrib/kernel
+Priority: optional
+Maintainer: HybridZFS <117061771+palermostest25@users.noreply.github.com>
+Build-Depends: debhelper-compat (= 13),
+               dh-sequence-dkms,
+               dh-python,
+               abigail-tools,
+               libaio-dev,
+               libblkid-dev,
+               libcurl4-openssl-dev | libcurl4-gnutls-dev,
+               libelf-dev,
+               libpam0g-dev,
+               libssl-dev | libssl1.0-dev,
+               libtirpc-dev,
+               libtool,
+               libudev-dev,
+               lsb-release,
+               python3-all-dev,
+               python3-cffi,
+               python3-setuptools,
+               python3-sphinx,
+               uuid-dev,
+               zlib1g-dev,
+Standards-Version: 4.7.3
+Homepage: https://github.com/palermostest25/HybridZFS
+Rules-Requires-Root: no
+
+Package: libnvpair3linux
+Section: contrib/libs
+Architecture: linux-any
+Multi-Arch: same
+Depends: ${misc:Depends}, ${shlibs:Depends},
+Breaks: libnvpair1, libnvpair1linux, libnvpair2linux, libnvpair3,
+Replaces: libnvpair1, libnvpair1linux, libnvpair2linux, libnvpair3,
+Description: Solaris name-value library for Linux
+ This library provides routines for packing and unpacking nv pairs for
+ transporting data across process boundaries, transporting between
+ kernel and userland, and possibly saving onto disk files.
+
+Package: libpam-zfs
+Section: contrib/admin
+Architecture: linux-any
+Depends: libpam-runtime, ${misc:Depends}, ${shlibs:Depends},
+Description: PAM module for managing encryption keys for ZFS
+ OpenZFS is a storage platform that encompasses the functionality of
+ traditional filesystems and volume managers. It supports data checksums,
+ compression, encryption, snapshots, and more.
+ .
+ This provides a Pluggable Authentication Module (PAM) that automatically
+ unlocks encrypted ZFS datasets upon login.
+
+Package: libzfslinux-dev
+Section: contrib/libdevel
+Architecture: linux-any
+Multi-Arch: same
+Depends: libblkid-dev,
+         libnvpair3linux (= ${binary:Version}),
+         libssl-dev | libssl1.0-dev,
+         libtirpc-dev,
+         libzfs7linux (= ${binary:Version}),
+         libzfsbootenv1linux (= ${binary:Version}),
+         libzpool7linux (= ${binary:Version}),
+         zlib1g-dev,
+         ${misc:Depends},
+Provides: libnvpair-dev,
+Description: OpenZFS filesystem development files for Linux
+ Header files and static libraries for compiling software against
+ libraries of OpenZFS filesystem.
+ .
+ This package includes the development files of libnvpair3,
+ libzpool7 and libzfs7, libzfsbootenv1.
+
+Package: libzfs7linux
+Section: contrib/libs
+Architecture: linux-any
+Multi-Arch: same
+Depends: ${misc:Depends}, ${shlibs:Depends},
+# The libcurl4 is loaded through dlopen("libcurl.so.4").
+# https://bugs.debian.org/cgi-bin/bugreport.cgi?bug=988521
+Recommends: libcurl4,
+# libzfs_core.so.3 is installed by libzfs7linux, so we need breaks/replaces
+Breaks: libzfs2, libzfs2linux, libzfs3linux, libzfs4, libzfs4linux, libzfs6linux,
+Replaces: libzfs2, libzfs2linux, libzfs3linux, libzfs4, libzfs4linux, libzfs6linux,
+Description: OpenZFS filesystem library for Linux - general support
+ OpenZFS is a storage platform that encompasses the functionality of
+ traditional filesystems and volume managers. It supports data checksums,
+ compression, encryption, snapshots, and more.
+ .
+ The OpenZFS library provides support for managing OpenZFS filesystems.
+
+Package: libzfsbootenv1linux
+Section: contrib/libs
+Architecture: linux-any
+Multi-Arch: same
+Depends: ${misc:Depends}, ${shlibs:Depends},
+Breaks: libzfs2, libzfs4,
+Replaces: libzfs2, libzfs4,
+Description: OpenZFS filesystem library for Linux
+ OpenZFS is a storage platform that encompasses the functionality of
+ traditional filesystems and volume managers. It supports data checksums,
+ compression, encryption, snapshots, and more.
+ .
+ The zfsbootenv library provides support for modifying ZFS label information.
+
+Package: libzpool7linux
+Section: contrib/libs
+Architecture: linux-any
+Multi-Arch: same
+Depends: ${misc:Depends}, ${shlibs:Depends},
+Breaks: libzpool2, libzpool5
+Replaces: libzpool2, libzpool5
+Description: OpenZFS pool library for Linux
+ OpenZFS is a storage platform that encompasses the functionality of
+ traditional filesystems and volume managers. It supports data checksums,
+ compression, encryption, snapshots, and more.
+ .
+ This zpool library provides support for managing zpools.
+
+Package: python3-pyzfs
+Section: contrib/python
+Architecture: linux-any
+Depends: python3-cffi,
+         zfsutils-linux (= ${binary:Version}),
+         ${misc:Depends},
+         ${python3:Depends},
+Description: wrapper for libzfs_core C library
+ libzfs_core is intended to be a stable interface for programmatic
+ administration of ZFS. This wrapper provides one-to-one wrappers for
+ libzfs_core API functions, but the signatures and types are more natural to
+ Python.
+ .
+ nvlists are wrapped as dictionaries or lists depending on their usage.
+ Some parameters have default values depending on typical use for
+ increased convenience. Enumerations and bit flags become strings and lists
+ of strings in Python. Errors are reported as exceptions rather than integer
+ errno-style error codes.  The wrapper takes care to provide one-to-many
+ mapping of the error codes to the exceptions by interpreting a context
+ in which the error code is produced.
+
+Package: pyzfs-doc
+Section: contrib/doc
+Architecture: all
+Multi-Arch: foreign
+Depends: ${misc:Depends}, ${sphinxdoc:Depends},
+Static-built-Using: ${sphinxdoc:Built-Using}
+Recommends: python3-pyzfs,
+Description: wrapper for libzfs_core C library (documentation)
+ libzfs_core is intended to be a stable interface for programmatic
+ administration of ZFS. This wrapper provides one-to-one wrappers for
+ libzfs_core API functions, but the signatures and types are more natural to
+ Python.
+ .
+ nvlists are wrapped as dictionaries or lists depending on their usage.
+ Some parameters have default values depending on typical use for
+ increased convenience. Enumerations and bit flags become strings and lists
+ of strings in Python. Errors are reported as exceptions rather than integer
+ errno-style error codes.  The wrapper takes care to provide one-to-many
+ mapping of the error codes to the exceptions by interpreting a context
+ in which the error code is produced.
+ .
+ This package contains the documentation.
+
+Package: zfs-initramfs
+Architecture: all
+Multi-Arch: foreign
+Depends: busybox-initramfs | busybox-static | busybox,
+         initramfs-tools,
+         zfsutils-linux (>= ${binary:Version}),
+         ${misc:Depends},
+Breaks: zfsutils-linux (<= 0.7.11-pve1~bpo1),
+Replaces: zfsutils-linux (<= 0.7.11-pve1~bpo1),
+Description: OpenZFS root filesystem capabilities for Linux - initramfs
+ OpenZFS is a storage platform that encompasses the functionality of
+ traditional filesystems and volume managers. It supports data checksums,
+ compression, encryption, snapshots, and more.
+ .
+ This package adds OpenZFS to the system initramfs with a hook
+ for the initramfs-tools infrastructure.
+
+Package: zfs-dracut
+Architecture: all
+Multi-Arch: foreign
+Depends: dracut, zfsutils-linux (>= ${source:Version}), ${misc:Depends},
+Description: OpenZFS root filesystem capabilities for Linux - dracut
+ OpenZFS is a storage platform that encompasses the functionality of
+ traditional filesystems and volume managers. It supports data checksums,
+ compression, encryption, snapshots, and more.
+ .
+ This package adds OpenZFS to the system initramfs with a hook
+ for the dracut infrastructure.
+
+Package: zfsutils-linux
+Section: contrib/admin
+Architecture: linux-any
+Depends: hybridzfs-dkms (>= ${source:Version}), python3, ${misc:Depends}, ${shlibs:Depends},
+Recommends: zfs-zed,
+Suggests: nfs-kernel-server, samba-common-bin (>= 3.0.23), zfs-initramfs,
+Conflicts: zfs, zfs-fuse, nordugrid-arc-client
+Provides: zfsutils,
+Description: command-line tools to manage OpenZFS filesystems
+ OpenZFS is a storage platform that encompasses the functionality of
+ traditional filesystems and volume managers. It supports data checksums,
+ compression, encryption, snapshots, and more.
+ .
+ This package provides the zfs and zpool commands to create and administer
+ OpenZFS filesystems.
+
+Package: zfs-zed
+Section: contrib/admin
+Architecture: linux-any
+Depends: zfsutils-linux (>= ${binary:Version}),
+         ${misc:Depends},
+         ${shlibs:Depends},
+Recommends: bsd-mailx | mailutils,
+Description: OpenZFS Event Daemon
+ OpenZFS is a storage platform that encompasses the functionality of
+ traditional filesystems and volume managers. It supports data checksums,
+ compression, encryption, snapshots, and more.
+ .
+ ZED (ZFS Event Daemon) monitors events generated by the ZFS kernel
+ module. When a zevent (ZFS Event) is posted, ZED will run any ZEDLETs
+ (ZFS Event Daemon Linkage for Executable Tasks) that have been enabled
+ for the corresponding zevent class.
+ .
+ This package provides the OpenZFS Event Daemon (zed).
+
+Package: zfs-test
+Section: contrib/admin
+Architecture: linux-any
+Depends: acl,
+         attr,
+         bc,
+         fio,
+         ksh,
+         lsscsi,
+         mdadm,
+         parted,
+         python3,
+         python3-pyzfs,
+         sudo,
+         sysstat,
+         zfsutils-linux (>=${binary:Version}),
+         ${misc:Depends},
+         ${shlibs:Depends},
+Recommends: nfs-kernel-server,
+Breaks: zfsutils-linux (<= 0.7.9-2),
+Replaces: zfsutils-linux (<= 0.7.9-2),
+Conflicts: zutils,
+Description: OpenZFS test infrastructure and support scripts
+ OpenZFS is a storage platform that encompasses the functionality of
+ traditional filesystems and volume managers. It supports data checksums,
+ compression, encryption, snapshots, and more.
+ .
+ This package provides the OpenZFS test infrastructure for destructively
+ testing and validating a system using OpenZFS. It is entirely optional
+ and should only be installed and used in test environments.
+
+Package: hybridzfs-dkms
+Section: contrib/kernel
+Architecture: all
+Depends: dkms (>= 3.0),
+         gcc,
+         initramfs-tools,
+         kmod,
+         libc6-dev | libc-dev,
+         make,
+         proxmox-default-headers,
+         ${misc:Depends},
+Recommends: hybridzfs-pve
+Breaks: zfsutils-linux (<< ${source:Version})
+Conflicts: zfs-dkms, openzfs-zfs-dkms
+Replaces: zfs-dkms, openzfs-zfs-dkms
+Provides: zfs-dkms
+Description: HybridZFS kernel modules for Proxmox VE (DKMS)
+ OpenZFS kernel modules with AnyRAID parity, rebalance and contraction.
+ They take precedence over the modules bundled with the Proxmox kernel,
+ which stay installed as a fallback.
+ .
+ After every kernel update the modules are built, the initramfs is
+ refreshed, and the last kernel known to work is pinned if the build
+ for a newer one is not ready.

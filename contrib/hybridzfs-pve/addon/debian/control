@@ -1,0 +1,35 @@
+Source: hybridzfs-pve
+Section: admin
+Priority: optional
+Maintainer: HybridZFS <117061771+palermostest25@users.noreply.github.com>
+Homepage: https://github.com/palermostest25/HybridZFS
+Build-Depends: debhelper-compat (= 13)
+Standards-Version: 4.7.0
+Rules-Requires-Root: no
+
+Package: hybridzfs-pve
+Architecture: all
+Depends: acl,
+         avahi-daemon,
+         hybridzfs-dkms (>= 2.4.99+hybrid3),
+         libjson-perl,
+         libpve-common-perl,
+         libpve-storage-perl,
+         nfs-kernel-server,
+         pve-manager (>= 9.0),
+         pve-manager (<< 10),
+         samba,
+         samba-common-bin,
+         wsdd2,
+         zfs-initramfs (>= 2.4.99+hybrid3),
+         zfs-zed (>= 2.4.99+hybrid3),
+         zfsutils-linux (>= 2.4.99+hybrid3),
+         ${misc:Depends},
+Description: HybridZFS pools, SMB and NFS shares in the Proxmox VE web interface
+ Extends the ZFS panel of a node with pools built from disks of different
+ sizes, adds disk management for ZFS pools (add, replace, remove,
+ rebalance, scrub) and a "File Shares" panel for SMB and NFS with
+ shares, users, connections and settings.
+ .
+ The additions load through the extension points of Proxmox VE. No file of
+ a Proxmox package is changed, so they stay in place across updates.

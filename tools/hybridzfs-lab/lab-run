@@ -3,7 +3,7 @@
 # Usage: lab-run NAME [first_phase]
 # Disposable TCG guest; disks are private sparse files under scratch/zts.
 set -euo pipefail
-S=/home/t3/HybridZFS-Lab/scratch
+S=$HOME/HybridZFS-Lab/scratch
 Z=$S/zts
 name=$1
 first=${2:-1}

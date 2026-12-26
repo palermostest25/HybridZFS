@@ -1,0 +1,32 @@
+#!/bin/sh
+set -e
+
+if [ "$1" = configure ]; then
+	if ! getent group smbshare >/dev/null; then
+		groupadd --system smbshare
+	fi
+	# owns what is written to the shares
+	if ! getent passwd smbshare >/dev/null; then
+		useradd --system --gid smbshare --no-create-home \
+		    --home-dir /nonexistent --shell /usr/sbin/nologin \
+		    --comment 'File shares (Proxmox VE)' smbshare
+	fi
+	if [ -d /run/systemd/system ]; then
+		systemctl daemon-reload || :
+	fi
+	install -m 644 /usr/share/hybridzfs/apt-guard.conf \
+	    /etc/apt/apt.conf.d/80hybridzfs-guard
+	# Get updates from the repository, unless it is set up already.  Only
+	# once, so that an administrator can remove the file.
+	if dpkg --compare-versions "$2" lt 1.2.0 &&
+	    ! grep -rqs /HybridZFS/apt /etc/apt/sources.list \
+	    /etc/apt/sources.list.d; then
+		install -m 644 /usr/share/hybridzfs/hybridzfs.sources \
+		    /etc/apt/sources.list.d/hybridzfs.sources
+	fi
+	/usr/libexec/hybridzfs/smb-config --enable ||
+	    echo "hybridzfs-pve: could not set up file sharing, see above" >&2
+fi
+
+#DEBHELPER#
+exit 0

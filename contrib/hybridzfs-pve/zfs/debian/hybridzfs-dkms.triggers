@@ -1,0 +1,3 @@
+interest-noawait /usr/lib/modules
+interest-noawait /lib/modules
+interest-noawait /usr/src

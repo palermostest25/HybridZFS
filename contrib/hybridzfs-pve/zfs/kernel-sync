@@ -1,0 +1,145 @@
+#!/bin/bash
+# SPDX-License-Identifier: CDDL-1.0
+#
+# Keep every installed Proxmox kernel bootable with the HybridZFS modules.
+#
+# For each kernel: build the DKMS modules if needed, and refresh the
+# initramfs when it is older than the module (root-on-ZFS loads zfs.ko from
+# there).  When the newest kernel is not ready, pin the newest one that is,
+# so that a kernel update cannot leave the machine running the bundled
+# module, which cannot import AnyRAID pools.  The pin is removed as soon as
+# the newest kernel is ready; a pin set by the administrator is left alone.
+#
+# Proxmox header packages run no kernel hooks, so this runs from a dpkg
+# trigger on the module and header directories, and once at boot.
+
+export PATH=/usr/sbin:/usr/bin:/sbin:/bin
+STATE=/var/lib/hybridzfs
+PINNED=$STATE/pinned-kernel
+STATUS=$STATE/kernel-status
+FETCH=0
+[ "$1" = "--fetch-headers" ] && FETCH=1
+
+mkdir -p "$STATE"
+# Do not hold the package manager back when another run is active: that run
+# started from an earlier package state, so wait for it and look again.
+exec 9>"$STATE/lock"
+flock 9
+
+log() { echo "hybridzfs: $*"; logger -t hybridzfs -- "$*" 2>/dev/null || :; }
+
+ver=$(dkms_ver=$(echo /usr/src/zfs-*+hybrid*); echo "${dkms_ver##*/zfs-}")
+if [ ! -d "/usr/src/zfs-$ver" ]; then
+	log "module source not found"
+	exit 0
+fi
+
+ready() {
+	case "$(modinfo -k "$1" -F version zfs 2>/dev/null)" in
+	"$ver"-*) return 0 ;;
+	esac
+	return 1
+}
+
+secure_boot() {
+	local var
+	for var in /sys/firmware/efi/efivars/SecureBoot-*; do
+		[ -e "$var" ] || return 1
+		[ "$(od -An -t u1 -j 4 -N 1 "$var" | tr -d ' ')" = 1 ]
+		return
+	done
+}
+
+# The kernel would refuse the unsigned module and be left without any ZFS.
+sb=0
+if secure_boot; then
+	sb=1
+	log "Secure Boot is on; keeping the ZFS module of Proxmox VE"
+fi
+
+boot_pin() {
+	cat /etc/kernel/proxmox-boot-pin 2>/dev/null
+}
+
+have_tool=0
+command -v proxmox-boot-tool >/dev/null && have_tool=1
+
+newest=
+newest_ready=
+tmp=$(mktemp "$STATE/.status.XXXXXX")
+while read -r k; do
+	[ -n "$k" ] || continue
+	newest=$k
+	if [ "$sb" = 1 ] && ! ready "$k"; then
+		echo "$k secure-boot" >>"$tmp"
+		continue
+	fi
+	if ! ready "$k" && [ ! -e "/lib/modules/$k/build/Makefile" ] &&
+	    [ "$FETCH" = 1 ]; then
+		log "fetching headers for $k"
+		# This triggers a second run through dpkg; let it have the lock.
+		flock -u 9
+		apt-get -q -y -o DPkg::Lock::Timeout=900 install \
+		    "proxmox-headers-$k" || log "no headers for $k"
+		flock 9
+	fi
+	if ! ready "$k" && [ -e "/lib/modules/$k/build/Makefile" ]; then
+		log "building zfs $ver for $k (takes a few minutes)"
+		# An interrupted installation can leave the module unregistered.
+		if [ ! -e "/var/lib/dkms/zfs/$ver/source" ]; then
+			mkdir -p "/var/lib/dkms/zfs/$ver"
+			ln -sfn "/usr/src/zfs-$ver" "/var/lib/dkms/zfs/$ver/source"
+		fi
+		dkms install -m zfs -v "$ver" -k "$k" --force ||
+		    log "build for $k FAILED, see /var/lib/dkms/zfs/$ver/build/make.log"
+	fi
+	if ready "$k"; then
+		mod=$(modinfo -k "$k" -n zfs)
+		if [ -e "/boot/initrd.img-$k" ] &&
+		    [ "$mod" -nt "/boot/initrd.img-$k" ]; then
+			log "refreshing the initramfs of $k"
+			env -u DPKG_MAINTSCRIPT_PACKAGE update-initramfs -u -k "$k" ||
+			    { log "initramfs update for $k FAILED"
+			    echo "$k initramfs-failed" >>"$tmp"; continue; }
+		fi
+		newest_ready=$k
+		echo "$k ready" >>"$tmp"
+	elif [ -e "/lib/modules/$k/build/Makefile" ]; then
+		echo "$k build-failed" >>"$tmp"
+	else
+		echo "$k no-headers" >>"$tmp"
+	fi
+done <<EOF
+$(for f in /boot/vmlinuz-*-pve; do
+	[ -e "$f" ] && echo "${f#/boot/vmlinuz-}"
+done | sort -V)
+EOF
+chmod 644 "$tmp"
+mv "$tmp" "$STATUS"
+
+[ "$have_tool" = 1 ] || exit 0
+pin=$(boot_pin)
+ours=$(cat "$PINNED" 2>/dev/null)
+if [ -n "$newest_ready" ] && [ "$newest_ready" != "$newest" ]; then
+	if [ -z "$pin" ] || { [ "$pin" = "$ours" ] &&
+	    [ "$pin" != "$newest_ready" ]; }; then
+		log "kernel $newest has no HybridZFS module; pinning $newest_ready"
+		proxmox-boot-tool kernel pin "$newest_ready"
+		# without a terminal, "pin" does not update the boot menu
+		proxmox-boot-tool refresh
+		[ "$(boot_pin)" = "$newest_ready" ] &&
+		    echo "$newest_ready" >"$PINNED"
+	fi
+elif [ -n "$ours" ] && [ "$newest_ready" = "$newest" ]; then
+	if [ "$pin" = "$ours" ]; then
+		log "kernel $newest is ready; removing the pin on $ours"
+		proxmox-boot-tool kernel unpin
+		proxmox-boot-tool refresh
+	fi
+	rm -f "$PINNED"
+fi
+if grep -q ' no-headers$' "$STATUS" && [ "$FETCH" = 0 ] &&
+    [ -d /run/systemd/system ]; then
+	systemctl start --no-block hybridzfs-kernel-sync.service || :
+fi
+exit 0

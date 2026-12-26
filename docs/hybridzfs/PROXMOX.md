@@ -1,0 +1,169 @@
+# HybridZFS on Proxmox VE 9
+
+Turns a Proxmox VE 9 node into a NAS: ZFS pools from disks of different
+sizes, managed in the normal Proxmox VE web interface, plus SMB and NFS
+shares.  The packages come from an APT repository, so they update together
+with the rest of the node.
+
+**This is experimental.  Use it for data you also have somewhere else.**
+See [STATUS.md](STATUS.md) for what has been tested.
+
+## Install
+
+1. Install Proxmox VE 9 from its ISO, on a disk of its own.  Turn
+   **Secure Boot off** in the BIOS setup.  Any file system works for the
+   boot disk.
+2. As root on the node (Node > Shell works):
+
+   ```sh
+   curl -fsSL https://palermostest25.github.io/HybridZFS/install.sh -o hybridzfs.sh
+   bash hybridzfs.sh
+   ```
+
+   It checks the node first and asks before it changes anything.
+   Building the kernel module takes 10 to 40 minutes, depending on the CPU:
+   it is built for the running kernel and for the newest one.
+3. Reboot, then reload the web interface with Ctrl+Shift+R.
+
+Needed: an x86-64 CPU, 4 GB of free space on `/`, an internet connection,
+and preferably 4 GB of memory or more.  A node without a subscription is
+switched to the free Proxmox repository.
+
+`--check` only looks at the node.  The log is
+`/var/log/hybridzfs-install.log`.
+
+### Adding the repository yourself
+
+```sh
+curl -fsSL https://palermostest25.github.io/HybridZFS/hybridzfs-archive-keyring.gpg \
+  -o /usr/share/keyrings/hybridzfs-archive-keyring.gpg
+curl -fsSL https://palermostest25.github.io/HybridZFS/hybridzfs.sources \
+  -o /etc/apt/sources.list.d/hybridzfs.sources
+curl -fsSL https://palermostest25.github.io/HybridZFS/hybridzfs.pref \
+  -o /etc/apt/preferences.d/hybridzfs.pref
+apt update
+apt install hybridzfs-pve
+```
+
+This leaves the checks to you: Secure Boot off, and a Proxmox repository
+that works.  Once the repository is there, an ordinary upgrade of the node
+installs HybridZFS too.
+
+## Create a pool
+
+Node > Disks > ZFS > Create: ZFS.
+
+- Disks that were used before (by QTS, for example) are not offered.  Wipe
+  them first: Node > Disks, select the disk, Wipe Disk.
+- Choose one of the *Mixed sizes* levels.  RAIDZ survives the loss of any
+  one disk, RAIDZ2 any two, RAIDZ3 any three.  Mirror and 3-way Mirror
+  keep two and three copies.
+- The dialog shows the usable space for the disks you selected.  *Data
+  Disks* is the number of data disks per stripe: more give more space,
+  fewer leave room to remove disks later.
+- *Add Storage* makes the pool available for VMs and containers as well.
+
+The other levels are the standard ZFS ones and make pools as usual.
+
+## Add, replace or remove a disk
+
+Select the pool and click *Manage Disks*.
+
+| Button | What happens |
+| --- | --- |
+| Add Disk | The disk joins the pool and existing data is spread onto it. |
+| Replace Disk | The new disk takes the place of the selected one. Use a larger one to grow the pool. |
+| Remove Disk | Data is moved off the disk, then it leaves the pool. Unplug it once it has disappeared from the list. |
+| Rebalance | Spreads the data evenly over all disks. |
+| Scrub | Checks all data and repairs it. Proxmox VE also does this every month. |
+
+Moves run in the background, and the pool stays in use.  They continue
+after a reboot or a power failure.  Adding, replacing with a disk of the
+same size or larger, and removing are possible while enough disks remain:
+at least data + parity disks.
+
+## File shares
+
+Node > File Shares.  A share works over SMB (Windows, macOS, phones), NFS
+(Linux, media players) or both at once.
+
+For SMB, add a user on *SMB Users* first.  These users exist only for file
+access; they cannot log in to the node or the web interface.
+
+Then add a share on *Shares*.  By default it gets a ZFS dataset of its
+own, so it can have a size limit.  An existing folder can be shared too.
+The *Address* column shows what to enter on the client.
+
+SMB shares can keep deleted files in `.recycle`, act as a Time Machine
+target, or allow guests.  `.recycle` is not emptied automatically: delete
+its contents over SMB to get the space back.  Windows, macOS and Linux
+find the server in the network view.
+
+NFS has no passwords.  *NFS Clients* says which networks, addresses or
+host names may connect; the network of the node is filled in.  By default
+everyone writes as one account (`smbshare`), so NFS clients and SMB users
+can change each other's files.  "Trust user IDs" keeps the IDs the client sends,
+including root, which some backup tools need.  To mount a share on Linux:
+
+```sh
+sudo mount -t nfs NODE:/tank/media /mnt
+```
+
+*Connections* shows who is connected.  If the Proxmox VE firewall is on,
+allow the `SMB` macro and TCP port 2049 for NFS version 4.
+
+The settings are kept in `/etc/hybridzfs/shares.json`.  Your own additions
+to `/etc/samba/smb.conf` and `/etc/exports` are left alone.
+
+## Updates
+
+Update Proxmox VE as usual, in the web interface or with
+`apt dist-upgrade`.  HybridZFS updates are in the same list.
+
+- An update to a Proxmox VE series that the installed HybridZFS does not
+  support (9.4 while it supports up to 9.3, for example) stops before any
+  package changes, and says so.  Once a HybridZFS that supports it is out,
+  both go in with the same upgrade.  The message also shows how to install
+  only the other updates, and how to go ahead anyway.
+- The web interface additions load through the extension directory of
+  Proxmox VE.  No Proxmox file is changed, so updates do not remove them.
+- The HybridZFS packages are pinned, so a newer ZFS from Proxmox does not
+  replace them.
+- For every new kernel the module is built automatically.  If that fails,
+  the node keeps starting the last kernel that works, and Disks > ZFS shows
+  a message.
+
+A release upgrade to Proxmox VE 10 needs a matching HybridZFS first.
+
+### Known limits of the pool format
+
+No released OpenZFS can read a mixed-size pool, and the format may still
+change: a later HybridZFS may need such a pool to be made again.
+
+Do not run `zpool upgrade` on the pool that Proxmox VE boots from.
+
+## Remove
+
+```sh
+bash hybridzfs.sh --uninstall
+```
+
+This goes back to the ZFS packages of Proxmox VE.  It refuses while a
+mixed-size pool exists, because only HybridZFS can read those.
+
+## When something goes wrong
+
+- *Disks > ZFS shows a yellow message*: it says which kernel has no module.
+  The build log is `/var/lib/dkms/zfs/*/build/make.log`.
+- *The panel is missing*: reload with Ctrl+Shift+R, then look at
+  `journalctl -u pveproxy -u pvedaemon | grep HybridZFS`.
+- *A share does not work*: `journalctl -u smbd -u nfs-server`,
+  `testparm -s` and `exportfs -s`.
+
+For a report, keep `zpool status -v`, `zpool history -il`, `dmesg`,
+`/proc/spl/kstat/zfs/dbgmsg` and `/var/log/hybridzfs-install.log`.
+
+## On phones
+
+The mobile interface of Proxmox VE has no pool or share management.  Use
+the desktop interface ("request desktop site").

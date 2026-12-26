@@ -4,8 +4,8 @@
 # tree.  Uses tools extracted into the private scratch prefix; installs
 # nothing on this host.
 set -euo pipefail
-S=/home/t3/HybridZFS-Lab/scratch
-SRC=/home/t3/HybridZFS-Lab/zfs
+S=$HOME/HybridZFS-Lab/scratch
+SRC=$HOME/HybridZFS-Lab/zfs
 REL=${REL:-1hybridzfs1}
 W=$S/pkg/work
 OUT=$S/pkg/out

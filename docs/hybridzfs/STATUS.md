@@ -1,7 +1,11 @@
 # HybridZFS status
 
-Branch `hybridzfs/anyraid`, based on OpenZFS master 8596f6343.
-Package version `2.4.99-1hybridzfs1`.
+Branch `hybridzfs/pve`, based on OpenZFS master 8596f6343.
+
+| Target | Packages |
+| --- | --- |
+| Proxmox VE 9 | `2.4.99+hybrid3-1` and `hybridzfs-pve` 1.2.0, see [PROXMOX.md](PROXMOX.md) |
+| Debian 13 | `2.4.99-1hybridzfs1`, see [TEST-NAS.md](TEST-NAS.md); built before the `hybridzfs/pve` changes |
 
 **Experimental.  Not reviewed by anyone but its author.  Do not put data
 you cannot lose on it.**  An independent review of the on-disk format
@@ -36,12 +40,48 @@ the moved data before the old locations are released.
   relocation.
 - `zpool wait -t anyraid_relocate` waits through the final scrub; the
   start time is set when a relocation starts.
+- `zpool status` tells a contraction from a rebalance, and shows tiles
+  and progress, also as JSON.  The start time survives an import.
+- `zpool rebalance`, `contract` and `online` accept vdev GUIDs.
+- `zpool create` reports a disk that cannot be opened as such, not as
+  too small.
+- A disk replaced while a rebalance pauses can no longer leave the
+  rebalance waiting forever.
+- Relocation no longer makes the kernel log "Large kmem_alloc".
 - `ztest` exercises anyraidz, attach/contract on AnyRAID, and scrubs
   after each relocation to check for errors.
 - Packaging: install the new man pages; ship `sys/vdev_anyraid_impl.h`
   in the DKMS source.
 
-## Testing done
+## Testing done for Proxmox VE
+
+Proxmox VE 9.3.1, installed from its ISO in a software-emulated VM with
+ZFS on the boot disk and six virtual disks of 40 to 120 GB.
+
+| What | Result |
+| --- | --- |
+| Clean install with `install.sh`, reboot | pass; HybridZFS active, nothing failed |
+| Machine loses power during the install | still boots with HybridZFS; running the installer again finishes it |
+| Install over a broken HybridZFS | pass |
+| Pool of mixed disks from the web interface; add, replace and remove a disk, scrub, trim, with shares mounted | pass, checksums unchanged |
+| SMB: read/write, read-only, guest and disabled users, wrong password, size limit, recycle bin | pass |
+| NFS 3 and 4.2: mounts, read-only, trusted IDs, files edited from both SMB and NFS | pass |
+| `apt dist-upgrade` with 52 packages, most from Proxmox, HybridZFS among them | pass |
+| Upgrade to a fake pve-manager 9.4 | stopped, nothing changed; passes once a supporting HybridZFS is in the same upgrade |
+| New kernel 7.3.11 through apt | headers fetched, module installed, booted |
+| Kernel whose module does not build | last working kernel stays selected, the web interface says so; undone afterwards |
+
+The VM is slow, so the installed modules were mostly compiled beforehand
+in a Debian 13 root file system with the same DKMS package, for kernels
+7.0.14-30, 7.0.14-36 and 7.3.11-1.  Clients were the same machine.
+Windows, macOS, Time Machine, clusters and real disks are untested.
+
+After the last change to the relocation code, 29 ZFS Test Suite entries
+were run again (rebalance, contraction, creation), all of them pass.
+`anyraid_rebalance_008`, which had found the stuck rebalance, passed six
+times in a row.  The full set of 95 below ran before that change.
+
+## Testing done for the ZFS core
 
 All of it on one x86_64 build host, Debian 13 headers 6.12.122, inside
 disposable qemu TCG guests on sparse files.  No real disks, no real
@@ -101,37 +141,31 @@ Every file's SHA-256 is checked after each step.
 22 `.deb` files, version `2.4.99-1hybridzfs1`, built with
 `dpkg-buildpackage` from this branch.  The DKMS source package was
 compiled against Debian 13 kernel headers 6.12.122+deb13-amd64
-(release build; `modinfo` version 2.4.99-1hybridzfs1).  It has not been
-installed through `apt`/`dkms` on a real Debian system.
+(release build; `modinfo` version 2.4.99-1hybridzfs1).  These
+Debian packages have not been installed on a running Debian system.
 
 ### Style and licence checks
 
 `cstyle`, `spdxcheck`, `testscheck`, `ztscheck`, `zstdcheck`,
-`shellcheck`, `checkbashisms`: pass.  `mancheck` ran without
-`mandoc` installed, so man pages were not linted.  `make checkabi` was
-not run (no libabigail).  Commit messages are within 72 columns.
+`shellcheck`, `checkbashisms`: pass, and `mandoc` accepts the new man
+pages.  `checkabi` (libabigail) reports only additions and enum growth;
+no existing signature changed.
 
 ## Known limitations
 
 - Feature GUIDs `org.hybridzfs:anyraid_raidz` and
   `org.hybridzfs:anyraid_relocate` are placeholders.  Pools created now
   may not import in any later version.
-- The relocation start time is not persisted; after an import it counts
-  from the import.
 - The rebalance allocation restriction keeps a heuristic margin
   (`2 * spa_alloc_count` stripes).  A pool that is nearly full may still
   hit ENOSPC during rebalance.
 - Trim and initialize may wait while relocation has many metaslabs
   disabled.
-- The `libzfs` ABI changes (new enum values) need review against
-  `lib/libzfs/libzfs.abi`; `make checkabi` was not run (no libabigail).
 - Contraction or replace of a disk holding no tiles is a no-op that
   moves nothing.  That is correct, but it can look surprising: after a
   rebalance the smallest disks may hold no tiles at all.
-- `zpool status` reports a finished contraction as
-  `rebalance: rebalanced ...`; the status structure does not record
-  which kind of relocation finished.
 - No real disks, no real hardware, no multi-day soak, no non-x86_64
   or FreeBSD build yet.
-- The packages conflict with Debian's `zfsutils-linux` and are not for
-  Proxmox VE.
+- The module is not signed, so Secure Boot has to be off.
+- Every disk must be larger than 16 GiB.
+- The mobile interface of Proxmox VE has no pool or share management.

@@ -2,7 +2,7 @@
 
 These are the scripts used to test this branch.  They are kept for
 review and reproduction, not as a supported interface.  Several contain
-hard-coded paths under `/home/t3/HybridZFS-Lab`; adjust them before use
+hard-coded paths under `$HOME/HybridZFS-Lab`; adjust them before use
 elsewhere.
 
 **Run them only on a disposable build host.**  The VM scripts create,

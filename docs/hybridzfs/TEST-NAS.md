@@ -1,4 +1,8 @@
-# Trying HybridZFS on a test NAS
+# Trying HybridZFS on plain Debian
+
+For Proxmox VE, use [PROXMOX.md](PROXMOX.md) instead: it has an
+installer and a web interface.  This page is about the Debian packages
+and the command line.
 
 HybridZFS is OpenZFS master plus AnyRAID with parity (`anyraidzP:D`),
 adding a disk with rebalance, and removing a disk (contraction).  It is
@@ -10,9 +14,9 @@ known not to work yet.
 
 - A spare amd64 machine (or VM with passed-through disks) running
   **Debian 13 (trixie)** with its stock kernel.
-- **Not Proxmox VE, and not a machine with pools you care about.**
-  The packages replace `zfsutils-linux` and the ZFS kernel module.  On
-  Proxmox, apt would remove `proxmox-ve` to make room.
+- **Not a machine with pools you care about.**  The packages replace
+  `zfsutils-linux` and the ZFS kernel module.  These packages are not
+  for Proxmox VE: apt would remove `proxmox-ve` to make room.
 - Several disks, ideally of different sizes, that may be wiped.
 - Kernel headers and DKMS, so the module builds for your kernel:
 
@@ -93,8 +97,7 @@ two; every disk must hold at least one tile.
 A rebalance or contraction survives export, reboot and power loss; it
 resumes on import.  Until the scrub that follows it finishes, the old
 copies of moved tiles stay reserved, so free space is lower than the
-final value.  `zpool status` labels a finished contraction
-"rebalance: rebalanced"; that is expected.
+final value.
 
 ## Useful things to test
 

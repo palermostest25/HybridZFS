@@ -1,0 +1,42 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>HybridZFS for Proxmox VE</title>
+<style>
+:root { color-scheme: light dark; }
+body { font: 16px/1.55 system-ui, sans-serif; max-width: 44rem; margin: 3rem auto; padding: 0 1rem; }
+h1 { margin-bottom: 0; } h2 { margin-top: 2.2rem; font-size: 1.2rem; }
+pre { padding: .9rem 1rem; overflow-x: auto; border: 1px solid #8886; border-radius: 6px; font-size: .88rem; }
+.note { border-left: 4px solid #d08700; padding: .2rem 1rem; }
+</style>
+</head>
+<body>
+<h1>HybridZFS for Proxmox VE</h1>
+<p>ZFS pools from disks of different sizes, with SMB and NFS shares in the
+Proxmox VE web interface.</p>
+<p>Current: hybridzfs-pve @ADDON@, ZFS @ZFS@, for Proxmox VE up to @PVE@ on x86-64.</p>
+<p class="note">Experimental. Use it only for data you have elsewhere. Other ZFS
+versions cannot read mixed-size pools. This is not a Proxmox or OpenZFS product.</p>
+<h2>Install</h2>
+<p>As root on the node, with Secure Boot off. It adds the repository, checks
+the node and installs. Reboot afterwards.</p>
+<pre>curl -fsSL https://palermostest25.github.io/HybridZFS/install.sh -o hybridzfs.sh
+bash hybridzfs.sh</pre>
+<h2>Or add the repository yourself</h2>
+<pre>curl -fsSL https://palermostest25.github.io/HybridZFS/hybridzfs-archive-keyring.gpg \
+  -o /usr/share/keyrings/hybridzfs-archive-keyring.gpg
+curl -fsSL https://palermostest25.github.io/HybridZFS/hybridzfs.sources \
+  -o /etc/apt/sources.list.d/hybridzfs.sources
+curl -fsSL https://palermostest25.github.io/HybridZFS/hybridzfs.pref \
+  -o /etc/apt/preferences.d/hybridzfs.pref
+apt update
+apt install hybridzfs-pve</pre>
+<h2>Updates</h2>
+<p>They appear under Node &gt; Updates with everything else. An upgrade to a
+Proxmox VE series that the installed HybridZFS does not support stops before
+any package changes.</p>
+<p><a href="https://github.com/palermostest25/HybridZFS">Source, guide and releases</a></p>
+</body>
+</html>
