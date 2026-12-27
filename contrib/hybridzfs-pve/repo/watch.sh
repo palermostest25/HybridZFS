@@ -32,7 +32,7 @@ fi
 
 cd /tmp && apt-get download hybridzfs-dkms && dpkg-deb -x hybridzfs-dkms_*.deb x || exit 1
 apt-get satisfy -y -q --no-install-recommends \
-    "$(dpkg-deb -f hybridzfs-dkms_*.deb Depends)" >/tmp/log 2>&1 ||
+    "$(dpkg-deb -f hybridzfs-dkms_*.deb Depends), libelf1t64" >/tmp/log 2>&1 ||
     { cat /tmp/log; exit 1; }
 cp -a x/usr/src/zfs-* /usr/src/
 ver=$(basename /usr/src/zfs-*+hybrid*); ver=${ver#zfs-}
@@ -41,8 +41,10 @@ for dir in /lib/modules/*-pve; do
 	if dkms build -m zfs -v "$ver" -k "$k" >/tmp/log 2>&1; then
 		echo "RESULT ok: zfs $ver builds for kernel $k"
 	else
-		tail -n 40 /tmp/log "/var/lib/dkms/zfs/$ver/build/make.log" \
-		    "/var/lib/dkms/zfs/$ver/build/config.log"
+		cat /tmp/log
+		grep -rhiE 'error|not found|cannot' --include='build.log*' \
+		    "/var/lib/dkms/zfs/$ver/build/build" | sort | uniq -c | head -n 40
+		tail -n 40 "/var/lib/dkms/zfs/$ver/build/make.log"
 		echo "RESULT zfs $ver does not build for kernel $k"
 		rc=1
 	fi
