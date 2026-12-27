@@ -41,6 +41,40 @@ ready() {
 	return 1
 }
 
+# The files of the ZFS packages that end up in an initramfs.
+TOOLS="libnvpair3linux libzfs7linux libzpool7linux zfs-initramfs
+    zfsutils-linux"
+
+# While these packages are being replaced, the tools and libraries on disk do
+# not fit together.  An initramfs made then cannot import the root pool.
+# dpkg runs this again, through a trigger, when all of them are in place.
+tools_match() {
+	local name state
+	for name in $TOOLS; do
+		state=$(dpkg-query -W -f '${db:Status-Status} ${Version}' \
+		    "$name" 2>/dev/null)
+		case "$state" in
+		half-installed*) return 1 ;;
+		*" $ver"-*) ;;
+		*) return 1 ;;
+		esac
+	done
+}
+
+# Is the initramfs of kernel $1 older than its module or the tools?
+initramfs_old() {
+	local img=/boot/initrd.img-$1 name file
+	[ -e "$img" ] || return 1
+	[ "$(modinfo -k "$1" -n zfs)" -nt "$img" ] && return 0
+	for name in $TOOLS; do
+		for file in "/var/lib/dpkg/info/$name.list" \
+		    "/var/lib/dpkg/info/$name:amd64.list"; do
+			[ "$file" -nt "$img" ] && return 0
+		done
+	done
+	return 1
+}
+
 secure_boot() {
 	local var
 	for var in /sys/firmware/efi/efivars/SecureBoot-*; do
@@ -94,9 +128,9 @@ while read -r k; do
 		    log "build for $k FAILED, see /var/lib/dkms/zfs/$ver/build/make.log"
 	fi
 	if ready "$k"; then
-		mod=$(modinfo -k "$k" -n zfs)
-		if [ -e "/boot/initrd.img-$k" ] &&
-		    [ "$mod" -nt "/boot/initrd.img-$k" ]; then
+		if initramfs_old "$k" && ! tools_match; then
+			log "the initramfs of $k waits for the other ZFS packages"
+		elif initramfs_old "$k"; then
 			log "refreshing the initramfs of $k"
 			env -u DPKG_MAINTSCRIPT_PACKAGE update-initramfs -u -k "$k" ||
 			    { log "initramfs update for $k FAILED"

@@ -4,7 +4,7 @@ Branch `hybridzfs/pve`, based on OpenZFS master 8596f6343.
 
 | Target | Packages |
 | --- | --- |
-| Proxmox VE 9 | `2.4.99+hybrid3-1` and `hybridzfs-pve` 1.2.0, see [PROXMOX.md](PROXMOX.md) |
+| Proxmox VE 9 | `2.4.99+hybrid4-1` and `hybridzfs-pve` 1.2.1, see [PROXMOX.md](PROXMOX.md) |
 | Debian 13 | `2.4.99-1hybridzfs1`, see [TEST-NAS.md](TEST-NAS.md); built before the `hybridzfs/pve` changes |
 
 **Experimental.  Not reviewed by anyone but its author.  Do not put data
@@ -55,13 +55,15 @@ the moved data before the old locations are released.
 
 ## Testing done for Proxmox VE
 
-Proxmox VE 9.3.1, installed from its ISO in a software-emulated VM with
+Proxmox VE 9.3.1, installed from its ISO in a virtual machine with
 ZFS on the boot disk and six virtual disks of 40 to 120 GB.
 
 | What | Result |
 | --- | --- |
 | Clean install with `install.sh`, reboot | pass; HybridZFS active, nothing failed |
-| Machine loses power during the install | still boots with HybridZFS; running the installer again finishes it |
+| `install.sh --uninstall`, reboot | pass; back on ZFS 2.4.4 of Proxmox VE. Refused while a mixed-size pool is imported |
+| Power cut at 7 points of the install and 11 of the uninstall | boots every time; running the same command again finishes it |
+| Upgrade from 1.2.0 to 1.2.1 through apt, reboot | pass |
 | Install over a broken HybridZFS | pass |
 | Pool of mixed disks from the web interface; add, replace and remove a disk, scrub, trim, with shares mounted | pass, checksums unchanged |
 | SMB: read/write, read-only, guest and disabled users, wrong password, size limit, recycle bin | pass |
@@ -71,9 +73,11 @@ ZFS on the boot disk and six virtual disks of 40 to 120 GB.
 | New kernel 7.3.11 through apt | headers fetched, module installed, booted |
 | Kernel whose module does not build | last working kernel stays selected, the web interface says so; undone afterwards |
 
-The VM is slow, so the installed modules were mostly compiled beforehand
-in a Debian 13 root file system with the same DKMS package, for kernels
-7.0.14-30, 7.0.14-36 and 7.3.11-1.  Clients were the same machine.
+The clean install and the upgrade compiled the module in the virtual
+machine for kernels 7.0.14-30 and 7.0.14-36 (15 minutes on 4 cores); the
+power cut runs used a copy compiled that way.  The pool, share, guard and
+7.3.11 kernel runs were made with 1.2.0, whose ZFS code and web interface
+are the same as in 1.2.1.  Clients were the same machine.
 Windows, macOS, Time Machine, clusters and real disks are untested.
 
 After the last change to the relocation code, 29 ZFS Test Suite entries

@@ -149,7 +149,9 @@ bash hybridzfs.sh --uninstall
 ```
 
 This goes back to the ZFS packages of Proxmox VE.  It refuses while a
-mixed-size pool exists, because only HybridZFS can read those.
+mixed-size pool exists, because only HybridZFS can read those.  If it is
+interrupted, run it again.  Update to 1.2.1 or later first: with 1.2.0, a
+power cut during the removal could leave the node unable to boot.
 
 ## When something goes wrong
 

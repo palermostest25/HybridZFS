@@ -311,6 +311,9 @@ Move the data elsewhere and destroy or export them first."
 	fi
 	confirm "Remove HybridZFS and its file shares (the files are kept)?"
 	step "Going back to the ZFS packages of Proxmox VE"
+	if [ "$(dpkg --audit)" ]; then
+		dpkg --force-confdef --force-confold --configure -a || :
+	fi
 	rm -f /etc/apt/preferences.d/hybridzfs.pref
 	apt_get update || die "apt-get update failed; is the network up?"
 	for name in $(zfs_packages); do

@@ -1,3 +1,11 @@
+zfs-linux (2.4.99+hybrid4-1) trixie; urgency=medium
+
+  * Never make an initramfs while the ZFS packages are only partly replaced:
+    losing power at that moment left the machine unable to boot.
+  * Name the libraries that a module build needs.
+
+ -- HybridZFS <hybridzfs@localhost>  Sun, 27 Dec 2026 21:00:00 +0000
+
 zfs-linux (2.4.99+hybrid3-1) trixie; urgency=medium
 
   * zfsutils-linux needs hybridzfs-dkms, so that adding the repository and
