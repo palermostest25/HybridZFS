@@ -32,7 +32,7 @@ fi
 
 cd /tmp && apt-get download hybridzfs-dkms && dpkg-deb -x hybridzfs-dkms_*.deb x || exit 1
 apt-get satisfy -y -q --no-install-recommends \
-    "$(dpkg-deb -f hybridzfs-dkms_*.deb Depends), libelf1t64" >/tmp/log 2>&1 ||
+    "$(dpkg-deb -f hybridzfs-dkms_*.deb Depends), libdw1t64, libelf1t64" >/tmp/log 2>&1 ||
     { cat /tmp/log; exit 1; }
 cp -a x/usr/src/zfs-* /usr/src/
 ver=$(basename /usr/src/zfs-*+hybrid*); ver=${ver#zfs-}
