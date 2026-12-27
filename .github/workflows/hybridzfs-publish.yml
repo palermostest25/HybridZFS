@@ -8,10 +8,22 @@ on:
 permissions:
   contents: read
 concurrency:
-  group: hybridzfs-pages
+  group: hybridzfs-pages-${{ github.event_name }}
   cancel-in-progress: false
 jobs:
+  # A release runs on its tag, but the signing key is for main only.
+  start:
+    if: github.event_name == 'release'
+    runs-on: ubuntu-24.04
+    permissions:
+      actions: write
+    steps:
+      - run: gh workflow run hybridzfs-publish.yml --ref main
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
   build:
+    if: github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-24.04
     environment: release
     steps:
