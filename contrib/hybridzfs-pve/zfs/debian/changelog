@@ -1,0 +1,22 @@
+zfs-linux (2.4.99+hybrid3-1) trixie; urgency=medium
+
+  * zfsutils-linux needs hybridzfs-dkms, so that adding the repository and
+    upgrading cannot replace the tools without the kernel module.
+  * Leave the ZFS module of Proxmox VE in place while Secure Boot is on.
+  * Write the boot menu after selecting the last working kernel.
+
+ -- HybridZFS <hybridzfs@localhost>  Sat, 26 Dec 2026 19:00:00 +0000
+
+zfs-linux (2.4.99+hybrid2-1) trixie; urgency=medium
+
+  * Fix a rebalance that could wait forever when a disk was replaced
+    while it was running.
+
+ -- HybridZFS <hybridzfs@localhost>  Sat, 26 Dec 2026 16:00:00 +0000
+
+zfs-linux (2.4.99+hybrid1-1) trixie; urgency=medium
+
+  * HybridZFS for Proxmox VE: OpenZFS master with AnyRAID parity,
+    rebalance and contraction, built with Proxmox VE package names.
+
+ -- HybridZFS lab <hybridzfs@localhost>  Sat, 26 Dec 2026 08:00:00 +0000
