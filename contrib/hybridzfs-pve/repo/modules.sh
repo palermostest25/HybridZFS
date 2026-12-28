@@ -25,7 +25,7 @@ note() { echo "RESULT $*"; echo "$*" >>"$status"; }
 die() { note "problem $*"; exit 1; }
 quiet() { "$@" >"$work/log" 2>&1 || { tail -n 60 "$work/log"; return 1; }; }
 
-quiet apt-get update -q && quiet apt-get install -y -q ca-certificates curl ||
+quiet apt-get update -q && quiet apt-get install -y -q ca-certificates curl xz-utils ||
     die "the Debian packages are not available"
 curl -fsSL --retry 5 https://enterprise.proxmox.com/debian/proxmox-archive-keyring-trixie.gpg \
     -o /usr/share/keyrings/proxmox-archive-keyring.gpg || die "no Proxmox key"
