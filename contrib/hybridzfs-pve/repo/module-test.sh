@@ -35,6 +35,8 @@ ln -s /proc/self/mounts /etc/mtab
 finish() { echo "MODULE-TEST: $*"; sync; poweroff -f; }
 run() { echo "+ $*"; "$@" || finish "FAILED: $*"; }
 uname -r
+# what the kernel said while booting is not about the module
+dmesg -c >/dev/null
 run insmod /spl.ko
 run insmod /zfs.ko
 run zfs version
@@ -68,7 +70,9 @@ run zpool import -d /tmp t
 run zpool destroy t
 run rmmod zfs
 run rmmod spl
-dmesg | grep -E 'BUG|Oops|WARNING|VERIFY|PANIC|Call Trace' && finish "FAILED: kernel messages"
+dmesg >/tmp/dmesg
+grep -q 'ZFS: Loaded module' /tmp/dmesg || finish "FAILED: no kernel messages"
+grep -E 'BUG|Oops|WARNING|VERIFY|PANIC|Call Trace' /tmp/dmesg && finish "FAILED: kernel messages"
 finish PASSED
 EOI
 chmod +x "$root/init"

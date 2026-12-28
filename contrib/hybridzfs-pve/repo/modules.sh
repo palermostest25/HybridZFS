@@ -99,6 +99,9 @@ if [ -z "$missing" ]; then
 	note "current $(dpkg-deb -f "$old" Version)"
 	exit 0
 fi
+# the newest default kernel first: it matters most
+missing=$({ echo "$missing" | grep -F "$default." | sort -rV
+    echo "$missing" | grep -vF "$default." | sort -rV; } | sed '/^$/d')
 echo "to build:" $missing
 
 quiet apt-get satisfy -y -q --no-install-recommends "dkms, gcc, make, libc6-dev,
@@ -133,13 +136,19 @@ build() {
 	"$here/module-test.sh" "$work/vmlinuz-$k" "$mod" "$work/tools"
 }
 built=0
+failed=0
 for k in $missing; do
+	if [ "$built" = 0 ] && [ "$failed" = 2 ]; then
+		note "problem stopped after two failures"
+		break
+	fi
 	echo "=== $k"
 	if build "$k"; then
 		note "ok ZFS $pkgver works with kernel $k"
 		built=$((built + 1))
 	else
 		note "problem ZFS $pkgver does not work with kernel $k"
+		failed=$((failed + 1))
 		rm -rf "$work/mod/$k"
 	fi
 	# room on the disk
