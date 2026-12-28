@@ -1,15 +1,24 @@
 name: HybridZFS APT repository
-# Index the packages of every release, sign the index and deploy it to Pages.
-# The packages are the ones that were tested; nothing is built here.
+# Every three hours, and for every release:
+#   modules  build and test the ZFS module for Proxmox VE kernels that have none
+#   release  publish them as a release of their own
+#   build    index the packages of the releases and sign the index
+#   deploy   put it on GitHub Pages
+#   report   open an issue when something needs attention, close it when fixed
 on:
+  schedule:
+    - cron: '17 */3 * * *'
   release:
     types: [published]
   workflow_dispatch:
 permissions:
   contents: read
 concurrency:
-  group: hybridzfs-pages-${{ github.event_name }}
+  group: hybridzfs-pages-${{ github.event_name == 'release' && 'start' || 'run' }}
   cancel-in-progress: false
+defaults:
+  run:
+    shell: bash
 jobs:
   # A release runs on its tag, but the signing key is for main only.
   start:
@@ -22,8 +31,100 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
+
+  modules:
+    if: github.event_name != 'release'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 340
+    outputs:
+      built: ${{ steps.result.outputs.built }}
+      publish: ${{ steps.result.outputs.publish }}
+      problems: ${{ steps.result.outputs.problems }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          ref: main
+          sparse-checkout: contrib/hybridzfs-pve
+      - name: Download the releases
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: contrib/hybridzfs-pve/repo/download.sh "$RUNNER_TEMP/in"
+      - name: Build and test modules in a Debian 13 container
+        run: |
+          mkdir "$RUNNER_TEMP/out"
+          kvm=()
+          [ -e /dev/kvm ] && kvm=(--device /dev/kvm)
+          docker run --rm "${kvm[@]}" -v "$PWD/contrib/hybridzfs-pve:/src:ro" \
+            -v "$RUNNER_TEMP/in:/in:ro" -v "$RUNNER_TEMP/out:/out" \
+            debian:trixie bash /src/repo/modules.sh /in /out
+      - name: Result
+        id: result
+        if: always()
+        run: |
+          status=$RUNNER_TEMP/out/status
+          touch "$status"
+          sudo chmod -R a+rX "$RUNNER_TEMP/out"
+          sed 's/^/- /' "$status" >>"$GITHUB_STEP_SUMMARY"
+          built=false publish=false
+          grep -q '^new ' "$status" && built=true publish=true
+          [ "$GITHUB_EVENT_NAME" = workflow_dispatch ] && publish=true
+          # an earlier run may have failed after the release
+          current=$(sed -n 's/^current //p' "$status")
+          if [ -n "$current" ] && ! curl -fsSL --retry 3 \
+              https://palermostest25.github.io/HybridZFS/apt/dists/trixie/main/binary-amd64/Packages |
+              grep -xF "Version: $current" >/dev/null; then
+            publish=true
+          fi
+          {
+            echo "built=$built"
+            echo "publish=$publish"
+            echo 'problems<<END_OF_LIST'
+            sed -n 's/^problem //p' "$status"
+            echo END_OF_LIST
+          } >>"$GITHUB_OUTPUT"
+      - if: steps.result.outputs.built == 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: modules
+          path: |
+            ${{ runner.temp }}/out/*.deb
+            ${{ runner.temp }}/out/SHA256SUMS
+          if-no-files-found: error
+
+  release:
+    needs: modules
+    if: needs.modules.outputs.built == 'true'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: modules
+          path: modules
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          cd modules
+          sha256sum --check SHA256SUMS
+          deb=$(echo hybridzfs-modules_*_amd64.deb)
+          version=${deb#hybridzfs-modules_}; version=${version%_amd64.deb}
+          {
+            echo 'Prebuilt ZFS modules, made and tested automatically. They reach nodes through the APT repository. Kernels:'
+            echo
+            dpkg-deb -f "$deb" Provides | tr ',' '\n' | sed 's/^ *hybridzfs-module-/- /'
+          } >../notes.md
+          gh release create "hybridzfs-modules-$version" --target main --latest=false \
+            --title "Kernel modules $version" --notes-file ../notes.md ./*.deb SHA256SUMS
+
   build:
-    if: github.event_name == 'workflow_dispatch'
+    needs: [modules, release]
+    if: >-
+      !cancelled() && needs.modules.result == 'success' &&
+      needs.modules.outputs.publish == 'true' && needs.release.result != 'failure'
     runs-on: ubuntu-24.04
     environment: release
     steps:
@@ -33,16 +134,11 @@ jobs:
           ref: main
           sparse-checkout: contrib/hybridzfs-pve
       - run: sudo apt-get update -q && sudo apt-get install -y -q apt-utils dpkg-dev
-      - name: Download every release
+      - name: Download the releases
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
-        run: |
-          mkdir "$RUNNER_TEMP/in"
-          gh release list --limit 1000 --exclude-drafts --json tagName --jq '.[].tagName' |
-          grep '^hybridzfs-' | while read -r tag; do
-            gh release download "$tag" --dir "$RUNNER_TEMP/in/$tag" --pattern '*.deb' --pattern SHA256SUMS
-          done
+        run: contrib/hybridzfs-pve/repo/download.sh "$RUNNER_TEMP/in"
       - name: Build and sign
         env:
           APT_SIGNING_KEY: ${{ secrets.APT_SIGNING_KEY }}
@@ -55,8 +151,10 @@ jobs:
       - uses: actions/upload-pages-artifact@fc324d3547104276b827a68afc52ff2a11cc49c9 # v5.0.0
         with:
           path: ${{ runner.temp }}/site
+
   deploy:
     needs: build
+    if: "!cancelled() && needs.build.result == 'success'"
     runs-on: ubuntu-24.04
     permissions:
       pages: write
@@ -67,3 +165,34 @@ jobs:
     steps:
       - id: deployment
         uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346 # v5.0.1
+
+  report:
+    needs: [modules, release, build, deploy]
+    if: always() && github.event_name != 'release'
+    runs-on: ubuntu-24.04
+    permissions:
+      actions: write
+      issues: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+    steps:
+      - name: Open or close the issue
+        env:
+          PROBLEMS: ${{ needs.modules.outputs.problems }}
+          FAILED: ${{ contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled') }}
+        run: |
+          title='HybridZFS needs an update for Proxmox VE'
+          open=$(gh issue list --state open --limit 100 --json number,title \
+            --jq ".[] | select(.title == \"$title\") | .number" | head -1)
+          if [ -z "$PROBLEMS" ] && [ "$FAILED" = false ]; then
+            [ -z "$open" ] || gh issue close "$open" --comment "Fixed: $RUN_URL"
+          elif [ -z "$open" ]; then
+            { echo "${PROBLEMS:-The run did not finish.}"; echo; echo "Log: $RUN_URL"; } >body
+            gh issue create --title "$title" --body-file body
+          fi
+      # GitHub stops schedules after 60 days without a commit; this counts anew
+      - name: Keep the schedule alive
+        if: always()
+        run: gh api -X PUT "repos/$GH_REPO/actions/workflows/hybridzfs-publish.yml/enable"

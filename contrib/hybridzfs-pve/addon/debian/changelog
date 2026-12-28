@@ -1,3 +1,13 @@
+hybridzfs-pve (1.3.0) trixie; urgency=medium
+
+  * The kernel module comes prebuilt; nothing is compiled on the node.
+  * An upgrade to a kernel that has no HybridZFS module yet is stopped
+    before any package changes.
+  * Show the real usable space of mixed-size pools, and suggest the number
+    of data disks that gives the most.
+
+ -- HybridZFS <hybridzfs@localhost>  Mon, 28 Dec 2026 12:00:00 +0000
+
 hybridzfs-pve (1.2.1) trixie; urgency=medium
 
   * Need the ZFS packages that survive a power cut during their upgrade.

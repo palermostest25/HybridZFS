@@ -1,4 +1,5 @@
 usr/src
 ../kernel-sync usr/libexec/hybridzfs
 ../hybridzfs-kernel-sync.service usr/lib/systemd/system
+../kernel-hook/hybridzfs etc/kernel/postinst.d
 ../hybridzfs.pref etc/apt/preferences.d

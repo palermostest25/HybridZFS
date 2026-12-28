@@ -11,6 +11,8 @@ git -C "$SRC" ls-files -z --cached --others --exclude-standard |
     tar -C "$SRC" --null --no-recursion -T - -cf - | tar -C "$W/zfs" -xf -
 cp -r "$SRC/contrib/hybridzfs-pve/zfs/debian" "$W/zfs/debian"
 cp "$SRC"/contrib/hybridzfs-pve/zfs/{kernel-sync,hybridzfs-kernel-sync.service,hybridzfs.pref} "$W/zfs/"
+mkdir "$W/zfs/kernel-hook"
+cp "$SRC/contrib/hybridzfs-pve/zfs/kernel-hook" "$W/zfs/kernel-hook/hybridzfs"
 sed -i 's@^\.\./@@' "$W/zfs/debian/hybridzfs-dkms.install"
 cd "$W/zfs"
 DEB_BUILD_OPTIONS="parallel=$(nproc) ${DEB_BUILD_OPTIONS:-}" \

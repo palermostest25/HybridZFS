@@ -74,6 +74,9 @@ sub module_status {
         } elsif ($current && $current->{state} eq 'build-failed') {
             $message = "The HybridZFS module could not be built for kernel $kernel."
                 . " See /var/lib/dkms/zfs/ on the node.";
+        } elsif ($current && $current->{state} eq 'no-module' && !@ready) {
+            $message = "There is no HybridZFS module for kernel $kernel yet."
+                . " Install all updates of this node, then reboot.";
         } elsif ($current && $current->{state} eq 'secure-boot') {
             $message = "Secure Boot is on, so the HybridZFS module cannot load. Turn it off in the"
                 . " BIOS setup, then run: systemctl start hybridzfs-kernel-sync";
@@ -82,10 +85,11 @@ sub module_status {
             $message .= " Reboot into $ready[-1]->{kernel}." if @ready;
         }
     }
-    my @failed = grep { $_->{state} ne 'ready' } @$kernels;
+    # Older kernels do not matter, as the newest one is booted.
+    my @failed = @$kernels ? grep { $_->{state} ne 'ready' } $kernels->[-1] : ();
     if (!$message && @failed) {
         $message = "The module is not ready for kernel "
-            . join(', ', map { $_->{kernel} } @failed)
+            . $failed[0]->{kernel}
             . "; this node keeps booting the last kernel that works.";
     }
 

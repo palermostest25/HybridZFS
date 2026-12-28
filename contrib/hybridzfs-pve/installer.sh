@@ -106,7 +106,7 @@ Turn Secure Boot off in the BIOS setup, then run this again."
 	ok "Secure Boot is off"
 	local free mem
 	free=$(df --output=avail -BM / | tail -1 | tr -dc 0-9)
-	[ "$free" -ge 4096 ] || die "4 GB of free space on / is needed, there are $free MB"
+	[ "$free" -ge 2048 ] || die "2 GB of free space on / is needed, there are $free MB"
 	ok "$((free / 1024)) GB free on /"
 	mem=$(awk '/^MemTotal/ { print int($2 / 1024) }' /proc/meminfo)
 	if [ "$mem" -lt 3500 ]; then
@@ -137,7 +137,9 @@ repositories() {
 	fi
 	step "Checking package repositories"
 	local dir=/etc/apt/sources.list.d
-	if pvesubscription get 2>/dev/null | grep -q '^status: *active'; then
+	# With pipefail, "command | grep -q" fails at random: grep stops reading at
+	# the first match, and the command dies of SIGPIPE.  Hence the $(...).
+	if [ -n "$(pvesubscription get 2>/dev/null | grep '^status: *active')" ]; then
 		ok "subscription active, repositories left alone"
 	else
 		local file
@@ -194,7 +196,7 @@ add_repository() {
 		Signed-By: $keyring
 	EOF
 	apt_get update || die "apt-get update failed; is the network up?"
-	apt-cache madison hybridzfs-pve | grep -q . ||
+	[ -n "$(apt-cache madison hybridzfs-pve)" ] ||
 	    die "the repository at $SITE has no packages"
 	ok "updates will come with the other updates of this node"
 }
@@ -213,28 +215,43 @@ unpack() {
 	ok "HybridZFS $BUNDLE"
 }
 
-install_packages() {
-	local running newest loaded headers=(proxmox-default-headers) debs=() deb name
-	running=$(uname -r)
-	step "Installing kernel headers"
-	# Headers for installed kernels; a missing one is not fatal unless it
-	# is the kernel that boots next.
-	for deb in /boot/vmlinuz-*-pve; do
-		name=proxmox-headers-${deb#/boot/vmlinuz-}
-		if apt-cache show "$name" >/dev/null 2>&1; then
-			headers+=("$name")
-		else
-			warn "no headers available for ${deb#/boot/vmlinuz-}"
-		fi
-	done
-	apt_get -y --no-install-recommends install "${headers[@]}" ||
-	    die "installing the kernel headers failed"
-	# let them go together with their kernels
-	apt-mark auto "${headers[@]:1}" >/dev/null 2>&1
+# The kernels that hybridzfs-modules has a module for.
+module_kernels() {
+	local deb
+	deb=$(find "$WORK/debs" -name 'hybridzfs-modules_*.deb' 2>/dev/null | head -1)
+	if [ -n "$deb" ]; then
+		dpkg-deb -f "$deb" Provides
+	else
+		apt-cache show --no-all-versions hybridzfs-modules 2>/dev/null |
+		    sed -n 's/^Provides: //p'
+	fi | tr ',' '\n' | sed -n 's/^ *hybridzfs-module-\([^ ]*\).*/\1/p' | sort -V
+}
 
-	step "Installing HybridZFS (building the kernel module takes a while)"
+install_packages() {
+	local running newest loaded debs=() deb name kernel='' series
+	running=$(uname -r)
+	step "Checking the kernel"
+	newest=$(for deb in /boot/vmlinuz-*-pve; do echo "${deb#/boot/vmlinuz-}"; done |
+	    sort -V | tail -1)
+	if [ -n "$(module_kernels | grep -xF -- "$newest")" ]; then
+		ok "there is a module for kernel $newest"
+	else
+		series=$(apt-cache depends proxmox-default-kernel 2>/dev/null |
+		    sed -n 's/.*Depends: proxmox-kernel-\([0-9.]*\)$/\1/p' | head -1)
+		for name in $(module_kernels); do
+			case "$name" in "$series".*) ;; *) continue ;; esac
+			apt-cache show "proxmox-kernel-$name-signed" >/dev/null 2>&1 &&
+			    kernel=$name
+		done
+		[ -n "$kernel" ] || die "there is no module for kernel $newest yet.
+Nothing was installed.  Try again in a few hours."
+		ok "kernel $newest has no module; kernel $kernel is installed as well"
+	fi
+
+	step "Installing HybridZFS"
+	[ -n "$kernel" ] && debs+=("proxmox-kernel-$kernel-signed")
 	if [ -z "$PAYLOAD_SHA" ]; then
-		debs=(hybridzfs-pve)
+		debs+=(hybridzfs-pve)
 		for name in $(zfs_packages); do
 			debs+=("$name")
 		done
@@ -258,8 +275,8 @@ install_packages() {
 	newest=$(tail -1 /var/lib/hybridzfs/kernel-status)
 	if ! grep -q ' ready$' /var/lib/hybridzfs/kernel-status; then
 		cat /var/lib/hybridzfs/kernel-status
-		die "the kernel module could not be built.  The node still boots with
-Proxmox's own ZFS.  Please keep $LOG and /var/lib/dkms/zfs."
+		die "no kernel got the module.  The node still boots with Proxmox's own
+ZFS.  Please keep $LOG."
 	fi
 	while read -r name deb; do
 		if [ "$deb" = ready ]; then
@@ -277,8 +294,8 @@ Proxmox's own ZFS.  Please keep $LOG and /var/lib/dkms/zfs."
 	else
 		warn "the SMB service is not running, see: journalctl -u smbd"
 	fi
-	if dpkg --verify pve-manager proxmox-widget-toolkit libpve-storage-perl |
-	    grep -v ' c /' | grep -q .; then
+	if [ -n "$(dpkg --verify pve-manager proxmox-widget-toolkit \
+	    libpve-storage-perl | grep -v ' c /')" ]; then
 		warn "files of Proxmox packages were changed by something else on this node"
 	fi
 	rm -rf "$WORK"
@@ -327,6 +344,9 @@ Move the data elsewhere and destroy or export them first."
 	    "${packages[@]}" hybridzfs-pve- hybridzfs-dkms- ||
 	    die "going back failed, see $LOG"
 	apt_get -y purge hybridzfs-dkms || :
+	if dpkg-query -W hybridzfs-modules >/dev/null 2>&1; then
+		apt_get -y purge hybridzfs-modules || :
+	fi
 	update-initramfs -u -k all || die "updating the initramfs failed"
 	echo
 	echo "${G}${B}Done. Reboot to load the ZFS module of Proxmox VE.$N"
@@ -346,7 +366,7 @@ main() {
 		cat <<-EOF
 		This installs HybridZFS $BUNDLE:
 		  - replaces the ZFS packages of this node with the HybridZFS build
-		  - builds its kernel module for every installed kernel
+		  - adds its kernel module, and a newer Proxmox kernel if needed
 		  - adds mixed-size pools, SMB and NFS shares to the web interface
 		  - installs Samba and the NFS server
 

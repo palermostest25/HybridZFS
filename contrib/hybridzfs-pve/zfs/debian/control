@@ -259,26 +259,31 @@ Description: OpenZFS test infrastructure and support scripts
 Package: hybridzfs-dkms
 Section: contrib/kernel
 Architecture: all
-Depends: dkms (>= 3.0),
-         gcc,
+Depends: hybridzfs-modules (>= ${source:Version}),
          initramfs-tools,
          kmod,
-         libc6-dev | libc-dev,
-         libdw1t64,
-         libelf1t64,
-         make,
-         proxmox-default-headers,
+         xz-utils,
          ${misc:Depends},
 Recommends: hybridzfs-pve
+Suggests: dkms (>= 3.0),
+          gcc,
+          libc6-dev | libc-dev,
+          libdw1t64,
+          libelf1t64,
+          make,
+          proxmox-default-headers,
 Breaks: zfsutils-linux (<< ${source:Version})
 Conflicts: zfs-dkms, openzfs-zfs-dkms
 Replaces: zfs-dkms, openzfs-zfs-dkms
 Provides: zfs-dkms
-Description: HybridZFS kernel modules for Proxmox VE (DKMS)
+Description: HybridZFS kernel modules for Proxmox VE
  OpenZFS kernel modules with AnyRAID parity, rebalance and contraction.
  They take precedence over the modules bundled with the Proxmox kernel,
  which stay installed as a fallback.
  .
- After every kernel update the modules are built, the initramfs is
- refreshed, and the last kernel known to work is pinned if the build
- for a newer one is not ready.
+ The modules come prebuilt in hybridzfs-modules.  This package puts them
+ in place for every installed kernel, refreshes the initramfs, and pins
+ the last kernel known to work if a newer one has no module.
+ .
+ It has the source as well.  With the suggested packages installed, a
+ module for any other kernel is built with DKMS.

@@ -1,15 +1,19 @@
 #!/bin/bash
 # SPDX-License-Identifier: AGPL-3.0-or-later
 #
-# APT DPkg::Pre-Install-Pkgs hook: stop an upgrade to a Proxmox VE series that
-# this HybridZFS release was not made for, before any package changes.  The
-# upgrade passes when the same run installs a HybridZFS that supports it.
-# A problem in this script never stops APT.
+# APT DPkg::Pre-Install-Pkgs hook: stop an upgrade before any package changes
+#  - to a Proxmox VE series that this HybridZFS release was not made for;
+#  - that leaves the newest kernel without a HybridZFS module.
+# The upgrade passes when the same run installs a HybridZFS that is ready for
+# it.  A problem in this script never stops APT.
 
 export PATH=/usr/sbin:/usr/bin:/sbin:/bin
 SUPPORTED=${HYBRIDZFS_SUPPORTED:-/usr/share/hybridzfs/pve-supported}
 
-pve='' addon=''
+KERNELS=${HYBRIDZFS_KERNELS:-/usr/lib/hybridzfs/kernels}
+BOOT=${HYBRIDZFS_BOOT:-/boot}
+
+pve='' addon='' modules='' kernels=''
 read -r line || exit 0
 [ "$line" = "VERSION 2" ] || exit 0
 # the APT configuration comes first and ends with an empty line
@@ -20,10 +24,65 @@ while read -r name _ _ new action; do
 	hybridzfs-pve)
 		# a second line for the same package says **CONFIGURE**
 		case "$action" in *.deb | '**REMOVE**') addon=$action ;; esac ;;
+	hybridzfs-modules)
+		case "$action" in *.deb) modules=$action ;; esac ;;
+	proxmox-kernel-*-pve | proxmox-kernel-*-pve-signed)
+		case "$action" in
+		*.deb)
+			name=${name#proxmox-kernel-}
+			kernels+="${name%-signed}"$'\n' ;;
+		esac ;;
 	esac
 done
-[ -n "$pve" ] || exit 0
 [ "$addon" = '**REMOVE**' ] && exit 0
+
+# Will the newest kernel have a module?
+check_kernel() {
+	local newest list file ver
+	[ -n "$kernels$modules" ] || return 0
+	newest=$({ printf '%s' "$kernels"
+	    for file in "$BOOT"/vmlinuz-*-pve; do
+		[ -e "$file" ] && echo "${file##*/vmlinuz-}"
+	    done; } | sort -V | tail -1)
+	[ -n "$newest" ] || return 0
+	if [ -n "$modules" ]; then
+		list=$(dpkg-deb -f "$modules" Provides 2>/dev/null | tr ',' '\n' |
+		    sed -n 's/^ *hybridzfs-module-\([^ ]*\).*/\1/p')
+	else
+		list=$(cat "$KERNELS" 2>/dev/null)
+	fi
+	if [ -z "$list" ]; then
+		echo "HybridZFS: could not check kernel $newest" >&2
+		return 0
+	fi
+	grep -qxF -- "$newest" <<<"$list" && return 0
+	# an older kernel can have its module already, from an earlier package
+	if [ -n "$modules" ]; then
+		ver=$(dpkg-deb -f "$modules" Version 2>/dev/null)
+		case "$(modinfo -k "$newest" -F version zfs 2>/dev/null)" in
+		"${ver%%-*}"-*) return 0 ;;
+		esac
+	fi
+	if [ "${HYBRIDZFS_ALLOW_UNSUPPORTED_KERNEL:-}" = 1 ]; then
+		echo "HybridZFS: no module for kernel $newest, going on as requested" >&2
+		return 0
+	fi
+	cat >&2 <<MSG
+
+HybridZFS: there is no ZFS module for kernel $newest yet.
+Nothing was changed.
+
+Modules for new Proxmox kernels normally follow within a few hours.  Refresh
+the package lists and upgrade again then; both go in together.
+
+To go ahead anyway: HYBRIDZFS_ALLOW_UNSUPPORTED_KERNEL=1 apt full-upgrade
+The node then keeps booting the last kernel that has a module.
+
+MSG
+	return 1
+}
+check_kernel || exit 1
+[ -n "$pve" ] || exit 0
 
 series() { [[ "$1" =~ ^([0-9]+)\.([0-9]+) ]] && echo $((10#${BASH_REMATCH[1]} * 1000 + 10#${BASH_REMATCH[2]})); }
 

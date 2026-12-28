@@ -4,7 +4,7 @@ Branch `hybridzfs/pve`, based on OpenZFS master 8596f6343.
 
 | Target | Packages |
 | --- | --- |
-| Proxmox VE 9 | `2.4.99+hybrid4-1` and `hybridzfs-pve` 1.2.1, see [PROXMOX.md](PROXMOX.md) |
+| Proxmox VE 9 | `2.4.99+hybrid5-1` and `hybridzfs-pve` 1.3.0, see [PROXMOX.md](PROXMOX.md) |
 | Debian 13 | `2.4.99-1hybridzfs1`, see [TEST-NAS.md](TEST-NAS.md); built before the `hybridzfs/pve` changes |
 
 **Experimental.  Not reviewed by anyone but its author.  Do not put data
@@ -60,24 +60,24 @@ ZFS on the boot disk and six virtual disks of 40 to 120 GB.
 
 | What | Result |
 | --- | --- |
-| Clean install with `install.sh`, reboot | pass; HybridZFS active, nothing failed |
+| Clean install with `install.sh`, reboot | pass; 2.5 minutes on 4 cores, no compiler installed, HybridZFS active, nothing failed |
 | `install.sh --uninstall`, reboot | pass; back on ZFS 2.4.4 of Proxmox VE. Refused while a mixed-size pool is imported |
-| Power cut at 7 points of the install and 11 of the uninstall | boots every time; running the same command again finishes it |
-| Upgrade from 1.2.0 to 1.2.1 through apt, reboot | pass |
+| Power cut at 5 points of the install and 7 of an upgrade that brings a new kernel and its module | boots every time; running the same command again finishes it |
+| Power cut at 11 points of the uninstall (1.2.1) | same |
+| Upgrade from 1.2.1 to 1.3.0 through apt, reboot | pass; nothing compiled |
+| Upgrade to a kernel that has no module yet | stopped, nothing changed; passes once the module is in the repository |
+| Module test on kernels 7.0.14-35, 7.0.14-36 and 7.3.11-1 (see `repo/module-test.sh`) | pass; a damaged module is rejected |
 | Install over a broken HybridZFS | pass |
 | Pool of mixed disks from the web interface; add, replace and remove a disk, scrub, trim, with shares mounted | pass, checksums unchanged |
 | SMB: read/write, read-only, guest and disabled users, wrong password, size limit, recycle bin | pass |
 | NFS 3 and 4.2: mounts, read-only, trusted IDs, files edited from both SMB and NFS | pass |
 | `apt dist-upgrade` with 52 packages, most from Proxmox, HybridZFS among them | pass |
 | Upgrade to a fake pve-manager 9.4 | stopped, nothing changed; passes once a supporting HybridZFS is in the same upgrade |
-| New kernel 7.3.11 through apt | headers fetched, module installed, booted |
+| New kernel 7.3.11 through apt (1.2.0, module built on the node) | booted |
 | Kernel whose module does not build | last working kernel stays selected, the web interface says so; undone afterwards |
 
-The clean install and the upgrade compiled the module in the virtual
-machine for kernels 7.0.14-30 and 7.0.14-36 (15 minutes on 4 cores); the
-power cut runs used a copy compiled that way.  The pool, share, guard and
-7.3.11 kernel runs were made with 1.2.0, whose ZFS code and web interface
-are the same as in 1.2.1.  Clients were the same machine.
+The pool, share, pve-manager guard and 7.3.11 kernel runs were made with
+1.2.0, whose ZFS code is the same.  Clients were the same machine.
 Windows, macOS, Time Machine, clusters and real disks are untested.
 
 After the last change to the relocation code, 29 ZFS Test Suite entries

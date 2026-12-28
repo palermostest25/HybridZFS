@@ -3,20 +3,26 @@
 #
 # Keep every installed Proxmox kernel bootable with the HybridZFS modules.
 #
-# For each kernel: build the DKMS modules if needed, and refresh the
-# initramfs when it is older than the module (root-on-ZFS loads zfs.ko from
-# there).  When the newest kernel is not ready, pin the newest one that is,
+# For each kernel: put the module from the hybridzfs-modules package in place
+# and refresh the initramfs when it is older than the module (root-on-ZFS
+# loads zfs.ko from there).  A kernel without a prebuilt module gets one from
+# DKMS, if dkms and a compiler are installed.  When the newest kernel is not ready, pin the newest one that is,
 # so that a kernel update cannot leave the machine running the bundled
 # module, which cannot import AnyRAID pools.  The pin is removed as soon as
 # the newest kernel is ready; a pin set by the administrator is left alone.
 #
 # Proxmox header packages run no kernel hooks, so this runs from a dpkg
 # trigger on the module and header directories, and once at boot.
+#
+#   kernel-sync                    all of the above
+#   kernel-sync --fetch-headers    may also download headers for a build
+#   kernel-sync --module KERNEL    only put the prebuilt module in place
 
 export PATH=/usr/sbin:/usr/bin:/sbin:/bin
 STATE=/var/lib/hybridzfs
 PINNED=$STATE/pinned-kernel
 STATUS=$STATE/kernel-status
+PREBUILT=/usr/lib/hybridzfs
 FETCH=0
 [ "$1" = "--fetch-headers" ] && FETCH=1
 
@@ -39,6 +45,34 @@ ready() {
 	"$ver"-*) return 0 ;;
 	esac
 	return 1
+}
+
+prebuilt() {
+	grep -qsxF -- "$1" "$PREBUILT/kernels"
+}
+
+# Put the prebuilt module of kernel $1 in place.  The old files stay until the
+# new ones are safely on disk.
+install_prebuilt() {
+	local dir=/lib/modules/$1/updates/hybridzfs new
+	new=$(mktemp -d "/lib/modules/$1/.hybridzfs.XXXXXX") || return 1
+	if tar -C "$new" --no-same-owner --strip-components=1 \
+	    -xJf "$PREBUILT/modules.tar.xz" "$1" &&
+	    [[ "$(modinfo -F version "$new/zfs.ko")" == "$ver"-* ]] &&
+	    [[ "$(modinfo -F vermagic "$new/zfs.ko")" == "$1 "* ]]; then
+		sync -f "$new"
+		mkdir -p "$dir"
+		mv -f "$new/spl.ko" "$new/zfs.ko" "$dir/"
+		rm -f "/lib/modules/$1"/updates/dkms/{spl,zfs}.ko*
+		depmod "$1"
+	fi
+	rm -rf "$new"
+	ready "$1"
+}
+
+can_build() {
+	command -v dkms >/dev/null && command -v gcc >/dev/null &&
+	    command -v make >/dev/null
 }
 
 # The files of the ZFS packages that end up in an initramfs.
@@ -91,12 +125,42 @@ if secure_boot; then
 	log "Secure Boot is on; keeping the ZFS module of Proxmox VE"
 fi
 
+if [ "$1" = --module ]; then
+	# from /etc/kernel/postinst.d, before the initramfs is made
+	if [ "$sb" = 0 ] && ! ready "$2" && prebuilt "$2"; then
+		install_prebuilt "$2" || log "no usable module for $2"
+	fi
+	exit 0
+fi
+
+# Modules of kernels that were removed.
+for dir in /lib/modules/*/updates/hybridzfs; do
+	k=${dir#/lib/modules/}
+	k=${k%%/*}
+	[ -d "$dir" ] && [ ! -e "/boot/vmlinuz-$k" ] || continue
+	rm -rf "$dir"
+	rmdir "/lib/modules/$k/updates" 2>/dev/null
+	# only the indexes that depmod made are left
+	[ -d "/lib/modules/$k/kernel" ] || rm -f "/lib/modules/$k"/modules.*
+	rmdir "/lib/modules/$k" 2>/dev/null
+done
+
 boot_pin() {
 	cat /etc/kernel/proxmox-boot-pin 2>/dev/null
 }
 
 have_tool=0
 command -v proxmox-boot-tool >/dev/null && have_tool=1
+
+kernels=$(for f in /boot/vmlinuz-*-pve; do
+	[ -e "$f" ] && echo "${f#/boot/vmlinuz-}"
+done | sort -V)
+last=${kernels##*$'\n'}
+
+# Older kernels are not worth a local build when the newest needs none.
+want_build() {
+	can_build && { [ "$1" = "$last" ] || ! prebuilt "$last"; }
+}
 
 newest=
 newest_ready=
@@ -108,8 +172,12 @@ while read -r k; do
 		echo "$k secure-boot" >>"$tmp"
 		continue
 	fi
+	if ! ready "$k" && prebuilt "$k"; then
+		log "installing the zfs $ver module for $k"
+		install_prebuilt "$k" || log "the module for $k is not usable"
+	fi
 	if ! ready "$k" && [ ! -e "/lib/modules/$k/build/Makefile" ] &&
-	    [ "$FETCH" = 1 ]; then
+	    [ "$FETCH" = 1 ] && want_build "$k"; then
 		log "fetching headers for $k"
 		# This triggers a second run through dpkg; let it have the lock.
 		flock -u 9
@@ -117,13 +185,15 @@ while read -r k; do
 		    "proxmox-headers-$k" || log "no headers for $k"
 		flock 9
 	fi
-	if ! ready "$k" && [ -e "/lib/modules/$k/build/Makefile" ]; then
+	if ! ready "$k" && [ -e "/lib/modules/$k/build/Makefile" ] &&
+	    want_build "$k"; then
 		log "building zfs $ver for $k (takes a few minutes)"
 		# An interrupted installation can leave the module unregistered.
 		if [ ! -e "/var/lib/dkms/zfs/$ver/source" ]; then
 			mkdir -p "/var/lib/dkms/zfs/$ver"
 			ln -sfn "/usr/src/zfs-$ver" "/var/lib/dkms/zfs/$ver/source"
 		fi
+		rm -rf "/lib/modules/$k/updates/hybridzfs"
 		dkms install -m zfs -v "$ver" -k "$k" --force ||
 		    log "build for $k FAILED, see /var/lib/dkms/zfs/$ver/build/make.log"
 	fi
@@ -138,15 +208,15 @@ while read -r k; do
 		fi
 		newest_ready=$k
 		echo "$k ready" >>"$tmp"
+	elif ! want_build "$k"; then
+		echo "$k no-module" >>"$tmp"
 	elif [ -e "/lib/modules/$k/build/Makefile" ]; then
 		echo "$k build-failed" >>"$tmp"
 	else
 		echo "$k no-headers" >>"$tmp"
 	fi
 done <<EOF
-$(for f in /boot/vmlinuz-*-pve; do
-	[ -e "$f" ] && echo "${f#/boot/vmlinuz-}"
-done | sort -V)
+$kernels
 EOF
 chmod 644 "$tmp"
 mv "$tmp" "$STATUS"

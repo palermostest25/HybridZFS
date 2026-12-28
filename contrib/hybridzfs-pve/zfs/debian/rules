@@ -121,6 +121,13 @@ override_dh_dkms:
 	# package half-installed.
 	sed -i '/added by dh_dkms/,/End automatically added/d' \
 		debian/hybridzfs-dkms.postinst.debhelper
+	# dkms is optional: hybridzfs-modules has the modules
+	sed -i '/^misc:Depends=/s/\(, \)\?dkms\( ([^)]*)\)\?//' \
+		debian/hybridzfs-dkms.substvars
+	! grep '^misc:Depends=.*dkms' debian/hybridzfs-dkms.substvars
+	sed -i 's/^\( *\)if \[  "$$(dkms status/\1if command -v dkms >\/dev\/null \&\& [ "$$(dkms status/' \
+		debian/hybridzfs-dkms.prerm.debhelper
+	grep -q 'command -v dkms' debian/hybridzfs-dkms.prerm.debhelper
 	rm -f '$(CURDIR)/scripts/zfs-dkms.dkms'
 
 override_dh_python3:

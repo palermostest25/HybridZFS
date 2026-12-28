@@ -11,7 +11,8 @@ Package: hybridzfs-pve
 Architecture: all
 Depends: acl,
          avahi-daemon,
-         hybridzfs-dkms (>= 2.4.99+hybrid4),
+         hybridzfs-dkms (>= 2.4.99+hybrid5),
+         hybridzfs-modules,
          libjson-perl,
          libpve-common-perl,
          libpve-storage-perl,
@@ -21,9 +22,9 @@ Depends: acl,
          samba,
          samba-common-bin,
          wsdd2,
-         zfs-initramfs (>= 2.4.99+hybrid4),
-         zfs-zed (>= 2.4.99+hybrid4),
-         zfsutils-linux (>= 2.4.99+hybrid4),
+         zfs-initramfs (>= 2.4.99+hybrid5),
+         zfs-zed (>= 2.4.99+hybrid5),
+         zfsutils-linux (>= 2.4.99+hybrid5),
          ${misc:Depends},
 Description: HybridZFS pools, SMB and NFS shares in the Proxmox VE web interface
  Extends the ZFS panel of a node with pools built from disks of different

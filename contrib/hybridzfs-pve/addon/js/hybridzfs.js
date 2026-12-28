@@ -79,7 +79,9 @@ Ext.ns('PVE.HybridZFS');
         let fits = (rows) =>
             layout.tiles.reduce((sum, count) => sum + Math.min(count, rows), 0) >= rows * width;
         let low = 0;
-        let high = Math.max(...layout.tiles);
+        // a stripe does not use every disk, so there can be more stripes than
+        // the largest disk has tiles
+        let high = Math.floor(layout.tiles.reduce((sum, count) => sum + count, 0) / width);
         while (low < high) {
             let mid = Math.ceil((low + high) / 2);
             if (fits(mid)) {

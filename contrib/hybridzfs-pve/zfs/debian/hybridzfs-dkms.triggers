@@ -1,6 +1,7 @@
 interest-noawait /usr/lib/modules
 interest-noawait /lib/modules
 interest-noawait /usr/src
+interest-noawait /usr/lib/hybridzfs
 interest-noawait /usr/sbin/zpool
 interest-noawait /usr/lib/x86_64-linux-gnu/libnvpair.so.3
 interest-noawait /usr/lib/x86_64-linux-gnu/libzfs.so.7

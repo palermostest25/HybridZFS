@@ -21,11 +21,12 @@ See [STATUS.md](STATUS.md) for what has been tested.
    ```
 
    It checks the node first and asks before it changes anything.
-   Building the kernel module takes 10 to 40 minutes, depending on the CPU:
-   it is built for the running kernel and for the newest one.
+   Nothing is compiled on the node: the kernel module comes prebuilt.  If
+   there is none for the installed kernel, a newer Proxmox kernel is
+   installed as well.
 3. Reboot, then reload the web interface with Ctrl+Shift+R.
 
-Needed: an x86-64 CPU, 4 GB of free space on `/`, an internet connection,
+Needed: an x86-64 CPU, 2 GB of free space on `/`, an internet connection,
 and preferably 4 GB of memory or more.  A node without a subscription is
 switched to the free Proxmox repository.
 
@@ -129,9 +130,15 @@ Update Proxmox VE as usual, in the web interface or with
   Proxmox VE.  No Proxmox file is changed, so updates do not remove them.
 - The HybridZFS packages are pinned, so a newer ZFS from Proxmox does not
   replace them.
-- For every new kernel the module is built automatically.  If that fails,
-  the node keeps starting the last kernel that works, and Disks > ZFS shows
-  a message.
+- The kernel modules come prebuilt in the package `hybridzfs-modules`.
+  GitHub looks for new Proxmox kernels every three hours, builds the module,
+  boots that kernel in a virtual machine, and tests the module on a
+  mixed-size pool there.  Only modules that pass are published.
+- An upgrade to a kernel that has no module yet stops before any package
+  changes.  Refresh and upgrade again a few hours later.  If you go ahead
+  anyway, the node keeps starting the last kernel that has a module.
+- For a kernel that Proxmox VE does not ship, install the packages that
+  `hybridzfs-dkms` suggests; the module is then built on the node.
 
 A release upgrade to Proxmox VE 10 needs a matching HybridZFS first.
 
@@ -156,7 +163,7 @@ power cut during the removal could leave the node unable to boot.
 ## When something goes wrong
 
 - *Disks > ZFS shows a yellow message*: it says which kernel has no module.
-  The build log is `/var/lib/dkms/zfs/*/build/make.log`.
+  Install all updates and reboot.  `journalctl -t hybridzfs` has details.
 - *The panel is missing*: reload with Ctrl+Shift+R, then look at
   `journalctl -u pveproxy -u pvedaemon | grep HybridZFS`.
 - *A share does not work*: `journalctl -u smbd -u nfs-server`,

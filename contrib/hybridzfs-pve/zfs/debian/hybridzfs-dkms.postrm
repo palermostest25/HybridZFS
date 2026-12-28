@@ -10,6 +10,12 @@ if [ "$1" = remove ]; then
 		proxmox-boot-tool refresh || :
 	fi
 	rm -rf /var/lib/hybridzfs
+	for dir in /lib/modules/*/updates/hybridzfs; do
+		[ -d "$dir" ] || continue
+		rm -rf "$dir"
+		kernel=${dir#/lib/modules/}
+		depmod "${kernel%%/*}" || :
+	done
 	if command -v update-initramfs >/dev/null; then
 		# The other ZFS packages may be half replaced here, and an
 		# initramfs made now could not import the root pool.  This
