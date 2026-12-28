@@ -103,7 +103,8 @@ echo "to build:" $missing
 
 quiet apt-get satisfy -y -q --no-install-recommends "dkms, gcc, make, libc6-dev,
     libdw1t64, libelf1t64, kmod, xz-utils, cpio, busybox-static, zstd,
-    qemu-system-x86" || die "the build tools do not install"
+    qemu-system-x86, libblkid1, libssl3t64, libtirpc3t64, libudev1, libuuid1,
+    zlib1g" || die "the build tools do not install"
 cp -a "$work/dkms/usr/src/zfs-$ver" /usr/src/ || die "no source in $dkms_deb"
 quiet dkms add -m zfs -v "$ver" || die "dkms add"
 for deb in "$(dirname "$dkms_deb")"/*.deb; do

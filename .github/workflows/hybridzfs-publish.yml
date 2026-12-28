@@ -64,8 +64,9 @@ jobs:
         if: always()
         run: |
           status=$RUNNER_TEMP/out/status
+          # the container ran as root
+          sudo chown -R "$(id -u)" "$RUNNER_TEMP/out"
           touch "$status"
-          sudo chmod -R a+rX "$RUNNER_TEMP/out"
           sed 's/^/- /' "$status" >>"$GITHUB_STEP_SUMMARY"
           built=false publish=false
           grep -q '^new ' "$status" && built=true publish=true
