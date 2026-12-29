@@ -1,9 +1,9 @@
 # HybridZFS on Proxmox VE 9
 
 Turns a Proxmox VE 9 node into a NAS: ZFS pools from disks of different
-sizes, managed in the normal Proxmox VE web interface, plus SMB and NFS
-shares.  The packages come from an APT repository, so they update together
-with the rest of the node.
+sizes, managed in the normal Proxmox VE web interface, a way to move old
+pools to them, and SMB and NFS shares.  The packages come from an APT
+repository, so they update together with the rest of the node.
 
 **This is experimental.  Use it for data you also have somewhere else.**
 See [STATUS.md](STATUS.md) for what has been tested.
@@ -65,6 +65,52 @@ Node > Disks > ZFS > Create: ZFS.
 - *Add Storage* makes the pool available for VMs and containers as well.
 
 The other levels are the standard ZFS ones and make pools as usual.
+
+## Move old pools into one
+
+Node > Disks > ZFS > *Migrate Pools* moves everything from one or more
+pools into another one: datasets, volumes of guests, snapshots, clones and
+settings.  The old pools can have any layout.
+
+The dialog looks at the pools and empty disks, and suggests the order that
+ends with all disks in one pool with the most space.  With enough empty
+disks that is one step.  Without, one old pool is first moved into the free
+space of another, and its disks start the new pool.  The first step is
+filled in; open the dialog again for the next one.  Before you start, it
+shows where everything goes, what gets a new name because two pools use the
+same one, which guests restart, and whether the space is enough.
+
+1. **Copy.**  The old pools stay in use.  This can take days; after a reboot
+   or an error, *Continue* goes on where it stopped.
+2. **Switch over.**  Guests and shares that use the old pools stop, the last
+   changes are copied, and everything starts again on the new pool.  Folders
+   keep their paths (`/tank/media` stays `/tank/media`), and storages and
+   shares keep their names.  The old pools are exported, not changed.  If
+   anything fails, the old pools are used again.
+3. **Check.**  A scrub reads the whole new pool.  Meanwhile, look whether
+   everything is there.  *Go Back* returns to the old pools; what was
+   written after the switch then stays behind on the new one.
+4. **Erase Old Pool.**  Only after the scrub found no errors, and only after
+   you typed the name of the pool.  It can add the disks to the new pool.
+   There is no way back after this.
+5. **Finish** removes the snapshots that the migration needed.
+
+Clear the tick at *Switch over to the new pool when everything is copied* to
+do step 2 at a time of your choice.
+
+Good to know:
+
+- A copy in the same machine is not a backup.  Have one before you erase.
+- The pool that Proxmox VE boots from cannot be moved.
+- Guests that ignore a shutdown stop the switch.  Shut them down yourself
+  first.  Guests under HA have to be removed from HA first.
+- NFS clients have to mount their shares again after the switch.
+- Encrypted datasets are copied without unlocking them.  Afterwards each one
+  has to be unlocked by itself, unless its key is in a file.
+- Bookmarks, holds and `zfs allow` permissions are not copied.
+- `/etc/fstab`, cron jobs and scripts that name a dataset (not a folder)
+  have to be changed by hand.
+- The state is in `/etc/hybridzfs/migration.json`.
 
 ## Add, replace or remove a disk
 

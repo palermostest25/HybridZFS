@@ -6535,6 +6535,10 @@ zpool_rebalance(zpool_handle_t *zhp, char **vdev_names, int count)
 		zfs_error_aux(hdl, "cannot rebalance while a checkpoint "
 		    "exists");
 		return (zfs_error(hdl, EZFS_CHECKPOINT_EXISTS, errbuf));
+	case ENOSPC:
+		zfs_error_aux(hdl, "not enough free space to go on writing "
+		    "while tiles are moved");
+		return (zfs_error(hdl, EZFS_NOSPC, errbuf));
 	default:
 		return (zpool_standard_error(hdl, ret, errbuf));
 	}
@@ -6577,8 +6581,8 @@ zpool_contract(zpool_handle_t *zhp, const char *anyraid_vdev_name,
 		    leaf_vdev_name, anyraid_vdev_name);
 		return (zfs_error(hdl, EZFS_INVALCONFIG, errbuf));
 	case ENOSPC:
-		zfs_error_aux(hdl, "insufficient free tiles to remove %s "
-		    "from %s", leaf_vdev_name, anyraid_vdev_name);
+		zfs_error_aux(hdl, "not enough free tiles or space to "
+		    "remove %s from %s", leaf_vdev_name, anyraid_vdev_name);
 		return (zfs_error(hdl, EZFS_NOSPC, errbuf));
 	case EXFULL:
 		zfs_error_aux(hdl, "could not find a valid relocation target "

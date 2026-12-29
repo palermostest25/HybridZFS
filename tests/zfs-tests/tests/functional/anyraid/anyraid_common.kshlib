@@ -86,3 +86,30 @@ function clean_mirror_spec_cases
 		poolexists $TESTPOOL && destroy_pool $TESTPOOL
 	done
 }
+
+#
+# Run a command that starts to move tiles, and wait until it is all done.  Fail
+# if the pool is suspended meanwhile: the command would never return.
+#
+function wait_relocated # pool command
+{
+	typeset pool=$1
+	typeset cmd=$2
+	typeset out=$TEST_BASE_DIR/relocate.$$
+	typeset -i i
+
+	(eval "$cmd" && zpool wait -t anyraid_relocate,scrub $pool
+	    echo $? >$out) &
+	for (( i = 0; i < 300; i++ )); do
+		if [[ "$(get_pool_prop health $pool)" == "SUSPENDED" ]]; then
+			zpool status $pool
+			log_fail "$pool was suspended by: $cmd"
+		fi
+		[[ -s $out ]] && break
+		sleep 1
+	done
+	[[ -s $out ]] || log_fail "Tiles are still being moved: $cmd"
+	typeset rc=$(<$out)
+	rm -f $out
+	[[ $rc == 0 ]] || log_fail "Failed with $rc: $cmd"
+}

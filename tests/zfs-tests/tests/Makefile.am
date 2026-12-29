@@ -623,7 +623,9 @@ ZTS_SCRIPT_FILES = \
 	functional/anyraid/anyraid_rebalance_007.ksh \
 	functional/anyraid/anyraid_rebalance_008.ksh \
 	functional/anyraid/anyraid_rebalance_009.ksh \
+	functional/anyraid/anyraid_rebalance_few_tiles_pos.ksh \
 	functional/anyraid/anyraid_rebalance_noop_neg.ksh \
+	functional/anyraid/anyraid_relocate_full_pos.ksh \
 	functional/anyraid/anyraid_scrub_001_pos.ksh \
 	functional/anyraid/anyraid_send_recv_001_pos.ksh \
 	functional/anyraid/anyraid_snapshot_001_pos.ksh \

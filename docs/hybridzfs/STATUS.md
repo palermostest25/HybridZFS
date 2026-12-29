@@ -4,7 +4,7 @@ Branch `hybridzfs/pve`, based on OpenZFS master 8596f6343.
 
 | Target | Packages |
 | --- | --- |
-| Proxmox VE 9 | `2.4.99+hybrid5-1` and `hybridzfs-pve` 1.3.0, see [PROXMOX.md](PROXMOX.md) |
+| Proxmox VE 9 | `2.4.99+hybrid6-1` and `hybridzfs-pve` 1.4.0, see [PROXMOX.md](PROXMOX.md) |
 | Debian 13 | `2.4.99-1hybridzfs1`, see [TEST-NAS.md](TEST-NAS.md); built before the `hybridzfs/pve` changes |
 
 **Experimental.  Not reviewed by anyone but its author.  Do not put data
@@ -30,8 +30,16 @@ the moved data before the old locations are released.
 
 - `dsl_scan`: initialise the relocation setup argument; run the done
   callback exactly once.
-- Rebalance: restrict new allocations to tiles that can still be mapped,
-  so a rebalance cannot run the vdev out of tile slots.
+- Rebalance and contraction: allow new allocations only in tiles that can
+  still be mapped, take the space that cannot be used out of what the
+  pool offers, and refuse to start when too little is left to write to.
+  Up to `hybrid5`, a rebalance could suspend a pool with few tiles in
+  use, because all space outside the tile being moved was blocked.  The
+  pool then hung until a reset, without losing data.
+- Import a pool that was filled up while a disk was being removed.
+- No I/O with a lock held that the I/O itself needs, and no waiting for
+  trim or initialize: both could hang a relocation, though never seen.
+- Rebalance: move the fewest tiles that even out the free space.
 - Contraction: free the space maps and flush-log entries of metaslabs
   beyond the new size; skip stale log entries on import (also in `zdb`).
 - Relocation setup takes the vdev locks, looks up vdevs by guid inside
@@ -72,18 +80,23 @@ ZFS on the boot disk and six virtual disks of 40 to 120 GB.
 | SMB: read/write, read-only, guest and disabled users, wrong password, size limit, recycle bin | pass |
 | NFS 3 and 4.2: mounts, read-only, trusted IDs, files edited from both SMB and NFS | pass |
 | `apt dist-upgrade` with 52 packages, most from Proxmox, HybridZFS among them | pass |
+| Upgrade from 1.3.0 to 1.4.0, with a new Proxmox kernel in the same upgrade, reboot | pass; moving data is refused until the reboot |
+| *Migrate Pools* by clicking only, without empty disks: a mirror of 2 × 80 GB, RAIDZ1 of 4 × 60 GB and RAIDZ1 of 4 × 40 GB become one pool of all ten | pass; every file, volume, snapshot, owner and mode the same afterwards and after a reboot, scrub without errors |
+| *Migrate Pools* into a new pool of empty disks, with clones, encryption, a linked guest, renamed datasets, shares and a running container; go back; discard; interrupted by a reset | pass |
 | Upgrade to a fake pve-manager 9.4 | stopped, nothing changed; passes once a supporting HybridZFS is in the same upgrade |
 | New kernel 7.3.11 through apt (1.2.0, module built on the node) | booted |
 | Kernel whose module does not build | last working kernel stays selected, the web interface says so; undone afterwards |
 
 The pool, share, pve-manager guard and 7.3.11 kernel runs were made with
-1.2.0, whose ZFS code is the same.  Clients were the same machine.
+1.2.0, before the relocation code changed.  Clients were the same machine.
 Windows, macOS, Time Machine, clusters and real disks are untested.
 
-After the last change to the relocation code, 29 ZFS Test Suite entries
-were run again (rebalance, contraction, creation), all of them pass.
-`anyraid_rebalance_008`, which had found the stuck rebalance, passed six
-times in a row.  The full set of 95 below ran before that change.
+The relocation code was changed again for `hybrid6`.  All 97 AnyRAID
+tests of the ZFS Test Suite pass with it, in KVM guests with the debug
+build.  Two are new: `anyraid_rebalance_few_tiles_pos` suspends the pool
+with the code of `hybrid5`, and `anyraid_relocate_full_pos` fills the
+pool while tiles are moved; it passed 17 more times in a loop.  Five
+`ztest` runs (rebalance, contraction, `-K anyraidz`) pass as well.
 
 ## Testing done for the ZFS core
 
@@ -160,11 +173,12 @@ no existing signature changed.
 - Feature GUIDs `org.hybridzfs:anyraid_raidz` and
   `org.hybridzfs:anyraid_relocate` are placeholders.  Pools created now
   may not import in any later version.
-- The rebalance allocation restriction keeps a heuristic margin
-  (`2 * spa_alloc_count` stripes).  A pool that is nearly full may still
-  hit ENOSPC during rebalance.
-- Trim and initialize may wait while relocation has many metaslabs
-  disabled.
+- A rebalance or the removal of a disk is refused with "out of space" when
+  the pool could not go on writing while tiles are moved.  Until it is
+  done, including the scrub, the space it holds back is not available.
+- After a relocation the free tiles can be spread less evenly than
+  before, and then form fewer stripes: some space is missing until the
+  next rebalance or the next disk.
 - Contraction or replace of a disk holding no tiles is a no-op that
   moves nothing.  That is correct, but it can look surprising: after a
   rebalance the smallest disks may hold no tiles at all.

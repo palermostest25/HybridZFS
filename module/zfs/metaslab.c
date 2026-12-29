@@ -3549,7 +3549,8 @@ metaslab_should_allocate(metaslab_t *msp, uint64_t asize, boolean_t try_hard,
 	 * This I/O needs to be written to a stable location and be retreivable
 	 * before the next TXG syncs. This is the case for ZIL writes. In that
 	 * case, if we're using an anyraid vdev, we can't use a tile that isn't
-	 * mapped yet.
+	 * mapped yet.  A mapped tile stays mapped, so this is not checked again
+	 * under the ms_lock, which must not be held to look at the map.
 	 */
 	if (mapped && vdev_is_anyraid(msp->ms_group->mg_vd) &&
 	    !vdev_anyraid_mapped(msp->ms_group->mg_vd, msp->ms_start, txg))
@@ -5302,7 +5303,7 @@ metaslab_group_alloc(metaslab_group_t *mg, zio_alloc_list_t *zal,
 		 * proceed.
 		 */
 		if (!metaslab_should_allocate(msp, asize, try_hard, txg,
-		    mapped)) {
+		    B_FALSE)) {
 			/* Passivate this metaslab and select a new one. */
 			metaslab_trace_add(zal, mg, msp, asize, d,
 			    TRACE_TOO_SMALL, allocator);
@@ -5397,7 +5398,7 @@ next:
 		 * metaslab.
 		 */
 		ASSERT(!metaslab_should_allocate(msp, asize, try_hard, txg,
-		    mapped));
+		    B_FALSE));
 
 		mutex_exit(&msp->ms_lock);
 	}
@@ -6434,17 +6435,16 @@ metaslab_group_disable_wait(metaslab_group_t *mg)
 }
 
 static void
-metaslab_group_disabled_increment(metaslab_group_t *mg, boolean_t wait)
+metaslab_group_disabled_increment(metaslab_group_t *mg)
 {
 	ASSERT(MUTEX_HELD(&mg->mg_ms_disabled_lock));
 	ASSERT(mg->mg_disabled_updating);
 
-	while (wait && mg->mg_ms_disabled >= max_disabled_ms) {
+	while (mg->mg_ms_disabled >= max_disabled_ms) {
 		cv_wait(&mg->mg_ms_disabled_cv, &mg->mg_ms_disabled_lock);
 	}
 	mg->mg_ms_disabled++;
-	if (wait)
-		ASSERT3U(mg->mg_ms_disabled, <=, max_disabled_ms);
+	ASSERT3U(mg->mg_ms_disabled, <=, max_disabled_ms);
 }
 
 /*
@@ -6453,8 +6453,8 @@ metaslab_group_disabled_increment(metaslab_group_t *mg, boolean_t wait)
  * metaslab group and limit them to prevent allocation failures from
  * occurring because all metaslabs are disabled.
  */
-static void
-metaslab_disable_impl(metaslab_t *msp, boolean_t wait)
+void
+metaslab_disable(metaslab_t *msp)
 {
 	ASSERT(!MUTEX_HELD(&msp->ms_lock));
 	metaslab_group_t *mg = msp->ms_group;
@@ -6472,8 +6472,8 @@ metaslab_disable_impl(metaslab_t *msp, boolean_t wait)
 	 */
 	metaslab_group_disable_wait(mg);
 	mg->mg_disabled_updating = B_TRUE;
-	if (msp->ms_disabled == 0) {
-		metaslab_group_disabled_increment(mg, wait);
+	if (msp->ms_disabled == msp->ms_disabled_nowait) {
+		metaslab_group_disabled_increment(mg);
 	}
 	mutex_enter(&msp->ms_lock);
 	msp->ms_disabled++;
@@ -6484,16 +6484,39 @@ metaslab_disable_impl(metaslab_t *msp, boolean_t wait)
 	mutex_exit(&mg->mg_ms_disabled_lock);
 }
 
-void
-metaslab_disable(metaslab_t *msp)
-{
-	metaslab_disable_impl(msp, B_TRUE);
-}
-
+/*
+ * Disable a metaslab without waiting for anything but short locks, so that
+ * syncing context can do it.  Such metaslabs do not count towards the limit
+ * of the group: many of them may stay disabled for a long time, and nobody
+ * must have to wait for that.  The caller makes sure that enough space is
+ * left to allocate from.  Undone by metaslab_enable_nowait().
+ */
 void
 metaslab_disable_nowait(metaslab_t *msp)
 {
-	metaslab_disable_impl(msp, B_FALSE);
+	metaslab_group_t *mg = msp->ms_group;
+
+	mutex_enter(&mg->mg_ms_disabled_lock);
+	mutex_enter(&msp->ms_lock);
+	msp->ms_disabled++;
+	msp->ms_disabled_nowait++;
+	mutex_exit(&msp->ms_lock);
+	mutex_exit(&mg->mg_ms_disabled_lock);
+}
+
+void
+metaslab_enable_nowait(metaslab_t *msp)
+{
+	metaslab_group_t *mg = msp->ms_group;
+
+	mutex_enter(&mg->mg_ms_disabled_lock);
+	mutex_enter(&msp->ms_lock);
+	ASSERT3U(msp->ms_disabled_nowait, >, 0);
+	ASSERT3U(msp->ms_disabled, >=, msp->ms_disabled_nowait);
+	msp->ms_disabled--;
+	msp->ms_disabled_nowait--;
+	mutex_exit(&msp->ms_lock);
+	mutex_exit(&mg->mg_ms_disabled_lock);
 }
 
 void
@@ -6512,12 +6535,12 @@ metaslab_enable(metaslab_t *msp, boolean_t sync, boolean_t unload)
 
 	mutex_enter(&mg->mg_ms_disabled_lock);
 	mutex_enter(&msp->ms_lock);
-	if (--msp->ms_disabled == 0) {
+	if (--msp->ms_disabled == msp->ms_disabled_nowait) {
 		mg->mg_ms_disabled--;
 		cv_broadcast(&mg->mg_ms_disabled_cv);
-		if (unload)
-			metaslab_unload(msp);
 	}
+	if (unload && msp->ms_disabled == 0)
+		metaslab_unload(msp);
 	mutex_exit(&msp->ms_lock);
 	mutex_exit(&mg->mg_ms_disabled_lock);
 }

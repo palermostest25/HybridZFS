@@ -397,9 +397,11 @@ struct metaslab {
 	boolean_t	ms_condense_wanted;
 
 	/*
-	 * The number of consumers which have disabled the metaslab.
+	 * The number of consumers which have disabled the metaslab, and how
+	 * many of those did so with metaslab_disable_nowait().
 	 */
 	uint64_t	ms_disabled;
+	uint64_t	ms_disabled_nowait;
 
 	/*
 	 * We must always hold the ms_lock when modifying ms_loaded

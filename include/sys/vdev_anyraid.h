@@ -73,12 +73,14 @@ typedef struct vdev_anyraid_relocate {
 
 	kmutex_t	var_lock;
 	kcondvar_t	var_cv;
-	uint64_t	var_nonalloc;
+	uint64_t	var_nonalloc;	/* dspace held back from the pool */
 	uint64_t	var_object;
 	/*
-	 * Metaslabs disabled during a rebalance because their logical
-	 * tiles could not be mapped while tiles are reserved for it.
+	 * Metaslabs disabled because their logical tiles could not be
+	 * mapped, mostly while tiles are reserved for a relocation, and the
+	 * number of logical tiles that can be used when that was found out.
 	 */
+	uint64_t	var_usable;
 	uint8_t		*var_restricted;
 	uint64_t	var_restricted_count;
 } vdev_anyraid_relocate_t;
@@ -134,7 +136,9 @@ int vdev_anyraid_load(vdev_t *vd);
 void anyraid_dtl_reassessed(vdev_t *vd);
 
 vdev_anyraid_relocate_t *vdev_anyraid_relocate_status(vdev_t *vd);
-void vdev_anyraid_setup_rebalance(vdev_t *vd, dmu_tx_t *tx);
+int vdev_anyraid_setup_rebalance(vdev_t *vd, dmu_tx_t *tx);
+void vdev_anyraid_update_limits(spa_t *spa);
+void vdev_anyraid_clear_nonalloc(vdev_t *vd);
 void spa_start_anyraid_relocate_thread(spa_t *spa);
 dsl_scan_done_func_t *anyraid_setup_scan_done(spa_t *spa, uint64_t vd_id,
     void **arg);

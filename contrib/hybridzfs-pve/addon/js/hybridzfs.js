@@ -37,6 +37,7 @@ Ext.ns('PVE.HybridZFS');
         zfsreplace: ['ZFS Pool', gettext('Replace Disk')],
         zfsremovedisk: ['ZFS Pool', gettext('Remove Disk')],
         zfsrebalance: ['ZFS Pool', gettext('Rebalance')],
+        zfsmigrate: ['ZFS Pool', gettext('Migrate')],
         smbpermissions: [gettext('File Share'), gettext('Set Permissions')],
         smbshareremove: [gettext('File Share'), gettext('Remove')],
     });
@@ -776,6 +777,1076 @@ Ext.ns('PVE.HybridZFS');
         },
     });
 
+    // --- moving old pools into a new one -----------------------------------
+
+    const NEW_POOL = '-'; // no pool can have this name
+    const sum = (list) => list.reduce((a, b) => a + b, 0);
+    const sizesOf = (pool) => pool.disks.map((disk) => Number(disk.size));
+
+    // Leave a little of each pool free, and room for metadata.
+    const fits = (need, space) => need * 1.03 <= space * 0.95;
+
+    // The order in which pools can be moved with the disks that are there, so
+    // that every disk ends up in one pool with the most space.  `target` is
+    // the mixed-size pool to move to, if there is one already.
+    //
+    // Returns { data, usable, steps }.  A step moves `from` into `to`, which is
+    // null for the new pool; `create` holds the disks to create it from.
+    PVE.HybridZFS.route = function (pools, empty, parity, target) {
+        let all = [...empty, ...(target ? sizesOf(target) : []), ...pools.flatMap(sizesOf)];
+        if (!pools.length || pools.length > 6) {
+            return undefined;
+        }
+
+        let search = function (data) {
+            let cache = {};
+            let usable = (sizes) =>
+                (cache[[...sizes].sort().join()] ??= PVE.HybridZFS.usable(sizes, parity, data));
+            let best;
+            let visit = function (state, steps) {
+                if (best && steps.length >= best.length) {
+                    return;
+                }
+                if (!state.pools.length) {
+                    best = steps;
+                    return;
+                }
+                let free = state.pool ? usable(state.pool) - state.used : usable(state.spare);
+                // everything that fits right away goes in one step
+                let batch = [];
+                for (let pool of [...state.pools].sort((a, b) => a.used - b.used)) {
+                    if (fits(sum(batch.map((p) => p.used)) + pool.used, free)) {
+                        batch.push(pool);
+                    }
+                }
+                for (let from of new Set([batch.length, 1].map((n) => batch.slice(0, n)))) {
+                    if (!from.length) {
+                        continue;
+                    }
+                    visit(
+                        {
+                            pools: state.pools.filter((p) => !from.includes(p)),
+                            spare: [],
+                            pool: [...(state.pool ?? state.spare), ...from.flatMap(sizesOf)],
+                            used: state.used + sum(from.map((p) => p.used)),
+                        },
+                        [...steps, { from, to: null, create: state.pool ? undefined : state.spare }],
+                    );
+                }
+                for (let from of state.pools) {
+                    for (let to of state.pools) {
+                        if (from === to || !fits(from.used, to.avail)) {
+                            continue;
+                        }
+                        let bigger = {
+                            ...to,
+                            used: to.used + from.used,
+                            avail: to.avail - from.used,
+                        };
+                        visit(
+                            {
+                                pools: state.pools
+                                    .filter((p) => p !== from)
+                                    .map((p) => (p === to ? bigger : p)),
+                                spare: state.pool ? [] : [...state.spare, ...sizesOf(from)],
+                                pool: state.pool && [...state.pool, ...sizesOf(from)],
+                                used: state.used,
+                            },
+                            [...steps, { from: [from], to }],
+                        );
+                    }
+                }
+            };
+            visit(
+                {
+                    pools,
+                    spare: empty,
+                    pool: target ? sizesOf(target) : undefined,
+                    used: target?.used ?? 0,
+                },
+                [],
+            );
+            return best;
+        };
+
+        let result;
+        let widths = target ? [target.data] : [];
+        for (let data = 1; !target && data + parity <= all.length; data++) {
+            widths.push(data);
+        }
+        for (let data of widths) {
+            let usable = PVE.HybridZFS.usable(all, parity, data);
+            // the same preference as for a new pool: a disk can be removed
+            if (!target && data > 2 && data + parity === all.length) {
+                continue;
+            }
+            let steps = usable && search(data);
+            // Every step copies data once more, which has to be worth it.
+            let score = steps ? usable * (1 - 0.08 * (steps.length - 1)) : 0;
+            if (score > (result?.score ?? 0)) {
+                result = { data, usable, steps, score };
+            }
+        }
+        return result;
+    };
+
+    Ext.define('PVE.HybridZFS.MigrateErase', {
+        extend: 'Proxmox.window.Edit',
+
+        title: gettext('Erase Old Pool'),
+        method: 'POST',
+        isCreate: true,
+        submitText: gettext('Erase'),
+        width: 500,
+        fieldDefaults: { labelWidth: 120 },
+
+        initComponent: function () {
+            let me = this;
+            me.items = [
+                {
+                    xtype: 'inputpanel',
+                    onGetValues: (values) => Ext.apply(values, { pool: me.pool }),
+                    items: [
+                        {
+                            xtype: 'displayfield',
+                            userCls: 'pmx-hint',
+                            value: Ext.String.format(
+                                gettext(
+                                    'This erases {0} and all its disks. After this you cannot go back to it.',
+                                ),
+                                me.pool,
+                            ),
+                        },
+                        {
+                            xtype: 'proxmoxcheckbox',
+                            name: 'add',
+                            fieldLabel: gettext('Disks'),
+                            boxLabel: Ext.String.format(gettext('Add them to {0}'), enc(me.target)),
+                            checked: me.canAdd,
+                            hidden: !me.canAdd,
+                            disabled: !me.canAdd,
+                            uncheckedValue: 0,
+                        },
+                        {
+                            xtype: 'textfield',
+                            name: 'confirm',
+                            fieldLabel: gettext('Pool name'),
+                            emptyText: gettext('Type the name of the old pool to confirm'),
+                            allowBlank: false,
+                            validator: (v) => v === me.pool || gettext('This is not the name of the pool'),
+                        },
+                    ],
+                },
+            ];
+            me.callParent();
+        },
+    });
+
+    Ext.define('PVE.HybridZFS.MigrateWindow', {
+        extend: 'Ext.window.Window',
+        alias: 'widget.pveHybridZFSMigrate',
+
+        title: gettext('Migrate Pools'),
+        modal: true,
+        width: 860,
+        height: 720,
+        minWidth: 320,
+        maximizable: true,
+        layout: 'card',
+
+        viewModel: {
+            data: {
+                target: null,
+                idle: false,
+                state: '',
+                ready: false,
+                starting: false,
+                scrubbed: false,
+                scrubbing: false,
+                erased: false,
+            },
+            formulas: {
+                isNew: (get) => get('target') === NEW_POOL,
+                noStart: (get) => !get('ready') || get('starting'),
+                noCopy: (get) => !get('idle') || !['copying', 'copied'].includes(get('state')),
+                noBack: (get) =>
+                    !get('idle') || get('erased') || !['switching', 'switched'].includes(get('state')),
+                noFinish: (get) => !get('idle') || get('state') === 'switching',
+                noErase: (get) => !get('idle') || get('state') !== 'switched' || !get('scrubbed'),
+                noScrub: (get) => !get('idle') || get('state') !== 'switched' || get('scrubbing'),
+                finishText: (get) =>
+                    get('state') === 'switched' ? gettext('Finish') : gettext('Discard Copy'),
+            },
+        },
+
+        controller: {
+            xclass: 'Ext.app.ViewController',
+
+            init: function (view) {
+                let me = this;
+                me.updatePlan = Ext.Function.createBuffered(me.loadPlan, 500, me);
+                me.reload();
+                let timer = setInterval(() => {
+                    if (!document.hidden) {
+                        me.reload(true);
+                    }
+                }, 3000);
+                view.on('destroy', () => clearInterval(timer));
+            },
+
+            reload: function (quiet) {
+                let me = this;
+                let view = me.getView();
+                if (me.loading) {
+                    return;
+                }
+                me.loading = true;
+                Proxmox.Utils.API2Request({
+                    url: view.url,
+                    method: 'GET',
+                    waitMsgTarget: quiet === true ? undefined : view,
+                    callback: () => {
+                        me.loading = false;
+                    },
+                    failure: (response) => {
+                        if (!view.destroyed && quiet !== true) {
+                            Proxmox.Utils.setErrorMask(view, enc(response.htmlStatus));
+                        }
+                    },
+                    success: ({ result }) => {
+                        if (view.destroyed) {
+                            return;
+                        }
+                        Proxmox.Utils.setErrorMask(view, false);
+                        let { pools, job } = result.data;
+                        me.pools = pools;
+                        if (job) {
+                            me.formLoaded = false;
+                            view.setActiveItem(me.lookup('status'));
+                            me.showJob(job);
+                        } else if (!me.formLoaded) {
+                            me.formLoaded = true;
+                            view.setActiveItem(me.lookup('form'));
+                            me.showForm();
+                        }
+                        me.lookup('formbar').setVisible(!job);
+                        me.lookup('jobbar').setVisible(!!job);
+                    },
+                });
+            },
+
+            // --- the form ---
+
+            showForm: function () {
+                let me = this;
+                me.job = undefined;
+                let old = me.pools.filter((pool) => !pool.boot);
+                me.lookup('sources').getStore().setData(old);
+                me.lookup('devs').getStore().load();
+                me.suggest();
+            },
+
+            selected: function () {
+                return this.lookup('sources')
+                    .getSelection()
+                    .map((rec) => rec.data);
+            },
+
+            level: function () {
+                return PVE.HybridZFS.levels[this.lookup('level').getValue()];
+            },
+
+            // Find a route for the current disks, and fill in its first step.
+            suggest: function () {
+                let me = this;
+                let store = me.lookup('devs').getStore();
+                if (!store.isLoaded() || !me.pools) {
+                    return; // called again when it is
+                }
+                let GB17 = 17 * GiB;
+                let empty = store
+                    .getRange()
+                    .filter((rec) => Number(rec.get('size')) >= GB17);
+                let mixed = me.pools.filter((pool) => pool.parity);
+                let target = mixed.length === 1 ? mixed[0] : undefined;
+                let old = me.pools.filter(
+                    (pool) =>
+                        !pool.boot &&
+                        !pool.parity &&
+                        pool.disks.length &&
+                        sizesOf(pool).every((size) => size >= GB17),
+                );
+                let parity = target?.parity ?? me.level().parity;
+                let route;
+                if (target || me.level().kind === 'raidz') {
+                    route = PVE.HybridZFS.route(
+                        old,
+                        target ? [] : empty.map((rec) => Number(rec.get('size'))),
+                        parity,
+                        target,
+                    );
+                }
+                me.route = route;
+                me.lookup('advice').setHtml(me.advice(route, old, target));
+
+                let step = route?.steps[0];
+                me.filling = true;
+                let grid = me.lookup('sources');
+                let names = step ? step.from.map((pool) => pool.name) : [];
+                grid.getSelectionModel().select(
+                    grid
+                        .getStore()
+                        .getRange()
+                        .filter((rec) => names.includes(rec.get('name'))),
+                );
+                me.updateTargets();
+                let to = step?.to ?? target;
+                me.lookup('target').setValue(to ? to.name : NEW_POOL);
+                if (step?.create) {
+                    me.lookup('devs').setSelection(empty);
+                }
+                me.filling = false;
+                me.updateForm();
+            },
+
+            advice: function (route, old, target) {
+                let size = PVE.HybridZFS.size;
+                if (!old.length) {
+                    return gettext('There is no other pool on this node that could be moved.');
+                }
+                if (!route) {
+                    return gettext(
+                        'With the free space and empty disks there are now, not everything can be ' +
+                            'combined into one pool. Connect more disks, or free some space. You ' +
+                            'can still move single pools below.',
+                    );
+                }
+                let name = target ? target.name : gettext('a new pool');
+                let lines = route.steps.map((step) => {
+                    let from = step.from.map((pool) => `<b>${enc(pool.name)}</b>`).join(', ');
+                    if (step.create) {
+                        return Ext.String.format(
+                            gettext('Create a new pool from {0} empty disks, move {1} into it, then erase and add the old disks.'),
+                            step.create.length,
+                            from,
+                        );
+                    }
+                    return step.to
+                        ? Ext.String.format(
+                              gettext('Move {0} into {1} for now, then erase {0}.'),
+                              from,
+                              `<b>${enc(step.to.name)}</b>`,
+                          )
+                        : Ext.String.format(
+                              gettext('Move {0} into the new pool, then erase and add the old disks.'),
+                              from,
+                          );
+                });
+                return (
+                    Ext.String.format(
+                        gettext('Best route: everything in {0} with about {1} of space.'),
+                        `<b>${enc(name)}</b>`,
+                        `<b>${size(route.usable)}</b>`,
+                    ) +
+                    (lines.length > 1
+                        ? `<ol style="margin: 4px 0 0 0; padding-left: 20px">${lines
+                              .map((line) => `<li>${line}</li>`)
+                              .join('')}</ol>${gettext('The first step is filled in below.')}`
+                        : ` ${lines[0]}`)
+                );
+            },
+
+            updateTargets: function () {
+                let me = this;
+                let sources = me.selected().map((pool) => pool.name);
+                let field = me.lookup('target');
+                let items = me.pools
+                    .filter((pool) => !pool.boot && !sources.includes(pool.name))
+                    .map((pool) => [
+                        pool.name,
+                        `${enc(pool.name)} (${PVE.HybridZFS.size(pool.avail)} ${gettext('free')})`,
+                    ]);
+                items.push([NEW_POOL, gettext('Create a new pool')]);
+                let old = field.getValue();
+                field.setComboItems(items);
+                field.setValue(items.some(([name]) => name === old) ? old : NEW_POOL);
+            },
+
+            onSources: function () {
+                let me = this;
+                if (!me.filling) {
+                    me.filling = true;
+                    me.updateTargets();
+                    me.filling = false;
+                    me.updateForm();
+                }
+            },
+
+            // What the form asks for, or undefined when it is not complete.
+            values: function () {
+                let me = this;
+                let sources = me.selected();
+                let target = me.lookup('target').getValue();
+                if (!sources.length) {
+                    return undefined;
+                }
+                let res = { sources: sources.map((pool) => pool.name).join(',') };
+                if (target && target !== NEW_POOL) {
+                    return { ...res, target };
+                }
+
+                let name = me.lookup('name');
+                let level = me.level();
+                let sizes = me.lookup('devs')
+                    .getSelection()
+                    .map((rec) => Number(rec.get('size')));
+                if (!name.isValid() || sizes.length < level.parity + 1) {
+                    return undefined;
+                }
+                let final = [...sizes, ...sources.flatMap(sizesOf)];
+                let data = 1;
+                if (level.kind === 'raidz') {
+                    data = me.bestWidth(sizes, final, level.parity, sum(sources.map((p) => p.used)));
+                    res.data = data;
+                }
+                let usable = PVE.HybridZFS.usable(sizes, level.parity, data);
+                Ext.apply(res, {
+                    target: name.getValue(),
+                    raidlevel: me.lookup('level').getValue(),
+                    devices: me.lookup('devs').getValue(),
+                });
+                return { ...res, usable, width: data, parity: level.parity, final };
+            },
+
+            // The width with the most space after the old disks have joined.
+            // It cannot be changed later.
+            bestWidth: function (now, final, parity, need) {
+                let me = this;
+                let max = now.length - parity;
+                if (me.route && !me.route.steps[0].to && me.route.data <= max) {
+                    return me.route.data;
+                }
+                let best;
+                for (let data = 1; data <= max; data++) {
+                    let usable = PVE.HybridZFS.usable(final, parity, data);
+                    let ok = fits(need, PVE.HybridZFS.usable(now, parity, data)) ? 1 : 0;
+                    if (data > 2 && data + parity === final.length) {
+                        continue;
+                    }
+                    if (!best || ok > best.ok || (ok === best.ok && usable > best.usable)) {
+                        best = { data, usable, ok };
+                    }
+                }
+                return best?.data ?? 1;
+            },
+
+            updateForm: function () {
+                let me = this;
+                if (me.filling) {
+                    return;
+                }
+                let values = me.values();
+                let size = PVE.HybridZFS.size;
+                let html = '';
+                if (values?.usable !== undefined) {
+                    html = Ext.String.format(
+                        gettext('{0} data and {1} parity disks per stripe: {2} now, {3} once the old disks have joined.'),
+                        values.width,
+                        values.parity,
+                        `<b>${size(values.usable)}</b>`,
+                        `<b>${size(PVE.HybridZFS.usable(values.final, values.parity, values.width))}</b>`,
+                    );
+                    html += `<br>${gettext('Experimental: only HybridZFS can read such a pool. Keep backups elsewhere.')}`;
+                }
+                me.lookup('newinfo').setHtml(html);
+                me.getViewModel().set('ready', false);
+                me.lookup('plan').setHtml(
+                    values ? `<i class="fa fa-refresh fa-spin"></i> ${gettext('Checking')}...` : '',
+                );
+                me.updatePlan();
+            },
+
+            loadPlan: function () {
+                let me = this;
+                let view = me.getView();
+                let values = !view.destroyed && !me.job && me.pools && me.values();
+                if (!values) {
+                    return;
+                }
+                let { sources, target, usable, parity, width } = values;
+                let params = { sources, target };
+                if (usable !== undefined) {
+                    Ext.apply(params, { usable, parity, data: width });
+                }
+                let request = (me.request = {});
+                Proxmox.Utils.API2Request({
+                    url: `${view.url}/plan`,
+                    method: 'GET',
+                    params,
+                    failure: (response) => {
+                        if (!view.destroyed && request === me.request) {
+                            me.lookup('plan').setHtml(enc(response.htmlStatus));
+                        }
+                    },
+                    success: ({ result }) => {
+                        if (!view.destroyed && request === me.request) {
+                            me.lookup('plan').setHtml(me.planHtml(result.data, target));
+                            me.getViewModel().set('ready', !result.data.errors.length);
+                        }
+                    },
+                });
+            },
+
+            planHtml: function (plan, target) {
+                let size = PVE.HybridZFS.size;
+                let icon = (cls) => `<i class="fa fa-fw ${cls}"></i> `;
+                let lines = [];
+                plan.errors.forEach((text) =>
+                    lines.push(icon('fa-times-circle critical') + enc(text)),
+                );
+                plan.warnings.forEach((text) =>
+                    lines.push(icon('fa-exclamation-triangle warning') + enc(text)),
+                );
+                lines.push(
+                    icon('fa-info-circle') +
+                        Ext.String.format(
+                            gettext('{0} datasets and volumes with all snapshots, {1}. {2} has {3} free.'),
+                            plan.datasets.length,
+                            size(plan.need),
+                            enc(target),
+                            size(plan.avail),
+                        ),
+                );
+                let running = plan.guests.filter((guest) => guest.running);
+                if (running.length) {
+                    let names = running.map((g) => enc(`${g.id} (${g.name})`)).join(', ');
+                    lines.push(
+                        icon('fa-power-off') +
+                            Ext.String.format(gettext('Guests that restart for the switch: {0}'), names),
+                    );
+                }
+                if (plan.storages.length) {
+                    lines.push(
+                        icon('fa-database') +
+                            Ext.String.format(
+                                gettext('Storages that keep working: {0}'),
+                                enc(plan.storages.join(', ')),
+                            ),
+                    );
+                }
+                if (plan.shares.length) {
+                    lines.push(
+                        icon('fa-folder-open') +
+                            Ext.String.format(
+                                gettext('File shares that keep working: {0}'),
+                                enc(plan.shares.join(', ')),
+                            ),
+                    );
+                }
+                let rows = plan.datasets.map(
+                    (ds) =>
+                        `<tr><td>${enc(ds.source)}</td><td style="padding: 0 10px">` +
+                        `<i class="fa fa-long-arrow-right"></i></td><td>` +
+                        (ds.renamed
+                            ? `<b>${enc(ds.target)}</b> (${gettext('renamed')})`
+                            : enc(ds.target)) +
+                        `</td><td style="padding-left: 20px; text-align: right">${size(ds.size)}</td></tr>`,
+                );
+                return (
+                    lines.map((line) => `<div style="margin-bottom: 4px">${line}</div>`).join('') +
+                    `<table style="margin-top: 8px">${rows.join('')}</table>`
+                );
+            },
+
+            start: function () {
+                let me = this;
+                let values = me.values();
+                if (!values) {
+                    return;
+                }
+                let { sources, target, raidlevel, devices, data } = values;
+                let params = { sources, target };
+                if (raidlevel) {
+                    Ext.apply(params, { raidlevel, devices });
+                    if (data) {
+                        params.data = data;
+                    }
+                }
+                params.switch = me.lookup('switch').getValue() ? 1 : 0;
+                let text = [
+                    raidlevel && gettext('Everything on the selected empty disks will be erased.'),
+                    params.switch &&
+                        gettext(
+                            'When everything is copied, the guests and shares on the old pools stop ' +
+                                'for a short time, and continue on the new pool.',
+                        ),
+                    gettext('The old pools stay as they are until you erase them.'),
+                    gettext('Start?'),
+                ];
+                me.confirm(text.filter(Boolean).join(' '), () => {
+                    // Creating the pool takes a moment, and the form stays until then.
+                    me.setStarting(true);
+                    me.post('', params);
+                });
+            },
+
+            setStarting: function (starting) {
+                let me = this;
+                clearTimeout(me.startTimer);
+                if (me.getView() && !me.getView().destroyed) {
+                    me.getViewModel().set('starting', starting);
+                    if (starting) {
+                        me.startTimer = setTimeout(() => me.setStarting(false), 60 * 1000);
+                    }
+                }
+            },
+
+            // --- a migration ---
+
+            showJob: function (job) {
+                let me = this;
+                me.setStarting(false);
+                let vm = me.getViewModel();
+                let size = PVE.HybridZFS.size;
+                me.job = job;
+                vm.set({
+                    idle: !job.running && PVE.HybridZFS.canModify(),
+                    state: job.state,
+                    scrubbed: job.scrub?.state === 'ok',
+                    scrubbing: job.scrub?.state === 'running',
+                    erased: job.sources.some((pool) => pool.erased),
+                });
+
+                let target = `<b>${enc(job.target)}</b>`;
+                let names = job.sources.map((pool) => `<b>${enc(pool.name)}</b>`).join(', ');
+                let text;
+                if (job.state === 'copying') {
+                    text = job.running
+                        ? gettext('Copying {0} to {1}. The old pools stay in use; you can close this window.')
+                        : gettext('The copy of {0} to {1} was interrupted. Continue starts where it stopped.');
+                } else if (job.state === 'copied') {
+                    text = job.running
+                        ? gettext('{0} was copied to {1}. The old pools are still in use.')
+                        : gettext(
+                              '{0} was copied to {1}. The old pools are still in use. Switch Over copies ' +
+                                  'what changed since, and continues on the new pool.',
+                          );
+                } else if (job.state === 'switching') {
+                    text = job.running
+                        ? gettext('Switching from {0} to {1}. Guests and shares are back in a moment.')
+                        : gettext('The switch from {0} to {1} was interrupted. Go back to the old pools, then try again.');
+                } else {
+                    text = gettext('Everything from {0} runs on {1} now.');
+                }
+                let lines = [Ext.String.format(text, names, target)];
+                if (job.state === 'switched') {
+                    let left = job.sources.filter((pool) => !pool.erased);
+                    let scrub = job.scrub ?? {};
+                    if (!left.length) {
+                        lines.push(gettext('All old pools were erased. You can finish the migration.'));
+                    } else if (scrub.state === 'ok') {
+                        lines.push(
+                            '<i class="fa fa-check good"></i> ' +
+                                gettext(
+                                    'The new pool was read completely without errors. Look whether ' +
+                                        'everything is there, then erase the old pools.',
+                                ),
+                        );
+                    } else if (scrub.state === 'running') {
+                        lines.push(
+                            Ext.String.format(
+                                gettext('The new pool is being checked: {0}. After that, the old pools can be erased.'),
+                                `${(Number(scrub.progress) * 100).toFixed(1)}%`,
+                            ),
+                        );
+                    } else {
+                        lines.push(
+                            '<i class="fa fa-exclamation-triangle warning"></i> ' +
+                                enc(scrub.message || gettext('The new pool was not checked yet.')),
+                        );
+                    }
+                }
+                if (job.error && !job.running) {
+                    lines.push(
+                        `<i class="fa fa-times-circle critical"></i> ${enc(job.error).replace(/\n/g, '<br>')}`,
+                    );
+                }
+                me.lookup('jobtext').setHtml(
+                    lines.map((line) => `<div style="margin-bottom: 8px">${line}</div>`).join(''),
+                );
+
+                let bar = me.lookup('progress');
+                bar.setVisible(!!job.running);
+                if (job.running) {
+                    let done = Number(job.progress?.done ?? 0);
+                    let total = Number(job.progress?.total ?? 0);
+                    let part = total ? Math.min(done / total, 1) : 0;
+                    bar.updateProgress(
+                        part,
+                        total
+                            ? `${(part * 100).toFixed(1)}% (${size(done)} ${gettext('of')} ${size(total)}) - ` +
+                                  enc(job.progress.dataset)
+                            : gettext('Working'),
+                    );
+                }
+
+                let menu = me.lookup('erase').getMenu();
+                let left = job.sources.filter((pool) => !pool.erased).map((pool) => pool.name);
+                if (left.join() !== me.eraseItems) {
+                    me.eraseItems = left.join();
+                    menu.removeAll();
+                    left.forEach((name) =>
+                        menu.add({
+                            text: enc(name),
+                            iconCls: 'fa fa-fw fa-trash-o',
+                            handler: () => me.erase(name),
+                        }),
+                    );
+                }
+                let store = me.lookup('datasets').getStore();
+                if (store.getCount() !== job.datasets.length) {
+                    store.setData(job.datasets);
+                }
+            },
+
+            post: function (action, params, method) {
+                let me = this;
+                let view = me.getView();
+                Proxmox.Utils.API2Request({
+                    url: view.url + (action ? `/${action}` : ''),
+                    method: method ?? 'POST',
+                    params,
+                    waitMsgTarget: view,
+                    failure: (response) => {
+                        me.setStarting(false);
+                        Ext.Msg.alert(gettext('Error'), response.htmlStatus);
+                    },
+                    success: ({ result }) => {
+                        me.lastTask = result.data;
+                        // A pool is created first, which can fail as well.
+                        Ext.create('Proxmox.window.TaskViewer', {
+                            upid: result.data,
+                            autoShow: true,
+                            taskDone: () => {
+                                me.setStarting(false);
+                                me.reload(true);
+                            },
+                        });
+                        me.reload(true);
+                    },
+                });
+            },
+            confirm: function (text, code) {
+                Ext.Msg.show({
+                    title: gettext('Confirm'),
+                    icon: Ext.Msg.WARNING,
+                    message: text,
+                    buttons: Ext.Msg.YESNO,
+                    defaultFocus: 'no',
+                    callback: (btn) => {
+                        if (btn === 'yes') {
+                            code();
+                        }
+                    },
+                });
+            },
+
+            copy: function () {
+                this.post('copy');
+            },
+            switchOver: function () {
+                this.confirm(
+                    gettext(
+                        'Guests and shares on the old pools stop for a short time, and continue on ' +
+                            'the new pool. Switch over?',
+                    ),
+                    () => this.post('copy', { switch: 1 }),
+                );
+            },
+            back: function () {
+                let changed =
+                    this.job.state === 'switched'
+                        ? `${gettext('What was changed since the switch is only on the new pool, and is not taken back.')} `
+                        : '';
+                this.confirm(`${changed}${gettext('Go back to the old pools?')}`, () => this.post('back'));
+            },
+            finish: function () {
+                let left = this.job.sources.filter((pool) => !pool.erased);
+                let text = gettext('Delete the copy? The old pools are not changed.');
+                if (this.job.state === 'switched') {
+                    text = left.length
+                        ? gettext(
+                              'Finish without erasing the old pools? They stay on their disks, and ' +
+                                  'going back is no longer possible here.',
+                          )
+                        : gettext('Finish the migration?');
+                }
+                this.confirm(text, () => this.post('', undefined, 'DELETE'));
+            },
+            erase: function (pool) {
+                let me = this;
+                let view = me.getView();
+                let target = me.pools.find((entry) => entry.name === me.job.target);
+                Ext.create('PVE.HybridZFS.MigrateErase', {
+                    pool,
+                    target: me.job.target,
+                    canAdd: !!target?.parity,
+                    url: `${view.url}/erase`,
+                    showTaskViewer: true,
+                    autoShow: true,
+                    apiCallDone: () => me.reload(true),
+                });
+            },
+            scrub: function () {
+                let me = this;
+                let view = me.getView();
+                Proxmox.Utils.API2Request({
+                    url: `/nodes/${view.nodename}/hybridzfs/pools/${encodeURIComponent(me.job.target)}/scrub`,
+                    method: 'POST',
+                    params: { action: 'start' },
+                    waitMsgTarget: view,
+                    failure: (response) => Ext.Msg.alert(gettext('Error'), response.htmlStatus),
+                    success: () => me.reload(true),
+                });
+            },
+            showLog: function () {
+                let upid = this.job?.upid ?? this.lastTask;
+                if (upid) {
+                    Ext.create('Proxmox.window.TaskViewer', { upid, autoShow: true });
+                }
+            },
+        },
+
+        items: [
+            {
+                xtype: 'panel',
+                reference: 'form',
+                border: false,
+                scrollable: 'y',
+                bodyPadding: 10,
+                layout: 'anchor',
+                defaults: { anchor: '100%' },
+                items: [
+                    {
+                        xtype: 'component',
+                        reference: 'advice',
+                        userCls: 'pmx-hint',
+                        padding: 8,
+                        margin: '0 0 10 0',
+                    },
+                    {
+                        xtype: 'gridpanel',
+                        reference: 'sources',
+                        title: gettext('Old Pools'),
+                        border: true,
+                        margin: '0 0 10 0',
+                        selModel: { selType: 'checkboxmodel', mode: 'SIMPLE' },
+                        store: { fields: ['name'], sorters: 'name' },
+                        listeners: { selectionchange: 'onSources' },
+                        columns: [
+                            { text: gettext('Name'), dataIndex: 'name', flex: 1, renderer: (v) => enc(v) },
+                            {
+                                text: gettext('Used'),
+                                dataIndex: 'used',
+                                width: 110,
+                                align: 'right',
+                                renderer: (v) => PVE.HybridZFS.size(v ?? 0),
+                            },
+                            {
+                                text: gettext('Usable'),
+                                dataIndex: 'usable',
+                                width: 110,
+                                align: 'right',
+                                renderer: (v) => PVE.HybridZFS.size(v ?? 0),
+                            },
+                            {
+                                text: gettext('Disks'),
+                                dataIndex: 'disks',
+                                flex: 1,
+                                renderer: function (disks) {
+                                    let counts = {};
+                                    disks.forEach((disk) => {
+                                        let size = PVE.HybridZFS.size(disk.size);
+                                        counts[size] = (counts[size] ?? 0) + 1;
+                                    });
+                                    return Object.entries(counts)
+                                        .map(([size, count]) => `${count} × ${size}`)
+                                        .join(', ');
+                                },
+                            },
+                            {
+                                text: gettext('Health'),
+                                dataIndex: 'health',
+                                width: 110,
+                                renderer: (v) => Proxmox.Utils.render_zfs_health(enc(v)),
+                            },
+                        ],
+                    },
+                    {
+                        xtype: 'proxmoxKVComboBox',
+                        reference: 'target',
+                        fieldLabel: gettext('Move to'),
+                        comboItems: [[NEW_POOL, gettext('Create a new pool')]],
+                        value: NEW_POOL,
+                        bind: { value: '{target}' },
+                        listeners: { change: 'updateForm' },
+                    },
+                    {
+                        xtype: 'container',
+                        layout: 'anchor',
+                        defaults: { anchor: '100%' },
+                        bind: { hidden: '{!isNew}' },
+                        items: [
+                            {
+                                xtype: 'textfield',
+                                reference: 'name',
+                                fieldLabel: gettext('Name'),
+                                value: 'nas',
+                                allowBlank: false,
+                                vtype: 'StorageId',
+                                listeners: { change: 'updateForm' },
+                            },
+                            {
+                                xtype: 'proxmoxKVComboBox',
+                                reference: 'level',
+                                fieldLabel: gettext('RAID Level'),
+                                comboItems: Object.entries(PVE.HybridZFS.levels).map(([key, info]) => [
+                                    key,
+                                    info.text,
+                                ]),
+                                value: 'anyraidz1',
+                                listeners: { change: 'suggest' },
+                            },
+                            {
+                                xtype: 'component',
+                                reference: 'newinfo',
+                                margin: '0 0 8 0',
+                            },
+                        ],
+                    },
+                    {
+                        xtype: 'component',
+                        reference: 'plan',
+                        margin: '5 0 10 0',
+                    },
+                    {
+                        xtype: 'proxmoxcheckbox',
+                        reference: 'switch',
+                        checked: true,
+                        boxLabel: gettext('Switch over to the new pool when everything is copied'),
+                    },
+                ],
+            },
+            {
+                xtype: 'panel',
+                reference: 'status',
+                border: false,
+                layout: { type: 'vbox', align: 'stretch' },
+                items: [
+                    { xtype: 'component', reference: 'jobtext', padding: '15 15 5 15' },
+                    { xtype: 'progressbar', reference: 'progress', hidden: true, margin: '0 15 10 15' },
+                    {
+                        xtype: 'gridpanel',
+                        reference: 'datasets',
+                        flex: 1,
+                        store: { fields: ['source', 'target', 'size'] },
+                        columns: [
+                            { text: gettext('From'), dataIndex: 'source', flex: 1, renderer: (v) => enc(v) },
+                            { text: gettext('To'), dataIndex: 'target', flex: 1, renderer: (v) => enc(v) },
+                            {
+                                text: gettext('Size'),
+                                dataIndex: 'size',
+                                width: 100,
+                                align: 'right',
+                                renderer: (v) => PVE.HybridZFS.size(Number(v ?? 0)),
+                            },
+                        ],
+                    },
+                ],
+            },
+        ],
+
+        dockedItems: [
+            {
+                xtype: 'toolbar',
+                reference: 'formbar',
+                dock: 'bottom',
+                ui: 'footer',
+                items: [
+                    '->',
+                    { text: gettext('Start'), handler: 'start', bind: { disabled: '{noStart}' } },
+                ],
+            },
+            {
+                xtype: 'toolbar',
+                reference: 'jobbar',
+                dock: 'bottom',
+                ui: 'footer',
+                hidden: true,
+                overflowHandler: 'menu',
+                items: [
+                    { text: gettext('Show Log'), handler: 'showLog' },
+                    '->',
+                    {
+                        text: gettext('Continue'),
+                        handler: 'copy',
+                        bind: { disabled: '{noCopy}', hidden: '{state !== "copying"}' },
+                    },
+                    {
+                        text: gettext('Switch Over'),
+                        handler: 'switchOver',
+                        bind: { disabled: '{noCopy}', hidden: '{state !== "copied"}' },
+                    },
+                    {
+                        text: gettext('Go Back'),
+                        handler: 'back',
+                        bind: { disabled: '{noBack}', hidden: '{state !== "switching" && state !== "switched"}' },
+                    },
+                    {
+                        text: gettext('Check Again'),
+                        handler: 'scrub',
+                        bind: { disabled: '{noScrub}', hidden: '{state !== "switched"}' },
+                    },
+                    {
+                        text: gettext('Erase Old Pool'),
+                        reference: 'erase',
+                        menu: [],
+                        bind: { disabled: '{noErase}', hidden: '{state !== "switched"}' },
+                    },
+                    {
+                        handler: 'finish',
+                        bind: { text: '{finishText}', disabled: '{noFinish}' },
+                    },
+                ],
+            },
+        ],
+
+        initComponent: function () {
+            let me = this;
+            me.url = `/nodes/${me.nodename}/hybridzfs/migration`;
+            let size = Ext.getBody().getViewSize();
+            me.width = Math.min(me.width, size.width - 20);
+            me.height = Math.min(me.height, size.height - 20);
+            // The disk list needs the node when it is created.
+            me.callParent();
+            let info = me.lookup('newinfo');
+            let box = info.up('container');
+            let devs = box.insert(box.items.indexOf(info), {
+                xtype: 'pmxMultiDiskSelector',
+                reference: 'devs',
+                nodename: me.nodename,
+                diskType: 'unused',
+                includePartitions: false,
+                height: 170,
+                margin: '0 0 8 0',
+                emptyText: gettext('No Disks unused'),
+            });
+            let controller = me.getController();
+            devs.on('selectionchange', () => controller.updateForm());
+            devs.getStore().on('load', () => me.destroyed || controller.suggest());
+        },
+    });
+
     PVE.HybridZFS.extendList = function (grid) {
         let detail = grid.down('#detailbtn');
         let tbar = detail?.up('toolbar');
@@ -801,23 +1872,45 @@ Ext.ns('PVE.HybridZFS');
             handler: open,
         });
         grid.on('selectionchange', (model, selected) => button.setDisabled(!selected.length));
+        tbar.insert(tbar.items.indexOf(button) + 1, {
+            text: gettext('Migrate Pools'),
+            iconCls: 'fa fa-truck',
+            disabled: !PVE.HybridZFS.canModify(),
+            handler: () =>
+                Ext.create('PVE.HybridZFS.MigrateWindow', {
+                    nodename: grid.nodename,
+                    autoShow: true,
+                    listeners: { destroy: () => grid.destroyed || grid.reload() },
+                }),
+        });
 
+        let hint = (text) =>
+            grid.destroyed ||
+            grid.addDocked({
+                xtype: 'component',
+                dock: 'top',
+                padding: '8 12',
+                userCls: 'pmx-hint',
+                html: `<i class="fa fa-exclamation-triangle warning"></i> ${text}`,
+            });
+        let get = (path, success) =>
+            Proxmox.Utils.API2Request({
+                url: `/nodes/${grid.nodename}/hybridzfs/${path}`,
+                method: 'GET',
+                failure: Ext.emptyFn,
+                success: ({ result }) => success(result.data),
+            });
         // Say so when the module that these pools need is not running.
-        Proxmox.Utils.API2Request({
-            url: `/nodes/${grid.nodename}/hybridzfs/status`,
-            method: 'GET',
-            failure: Ext.emptyFn,
-            success: ({ result }) => {
-                if (!grid.destroyed && result.data.message) {
-                    grid.addDocked({
-                        xtype: 'component',
-                        dock: 'top',
-                        padding: '8 12',
-                        userCls: 'pmx-hint',
-                        html: `<i class="fa fa-exclamation-triangle warning"></i> ${enc(result.data.message)}`,
-                    });
-                }
-            },
+        get('status', ({ message }) => message && hint(enc(message)));
+        // Storages are off until this is resolved.
+        get('migration', ({ job }) => {
+            if (job?.state === 'switching' && !job.running) {
+                hint(
+                    gettext(
+                        'Switching to a new pool was interrupted. Click Migrate Pools, then Go Back.',
+                    ),
+                );
+            }
         });
     };
 

@@ -2416,6 +2416,8 @@ vdev_open(vdev_t *vd, cred_t *cred)
 	 * Make sure the allocatable size hasn't shrunk too much.
 	 */
 	if (asize < vd->vdev_min_asize) {
+		vdev_dbgmsg(vd, "asize %llu is below the minimum of %llu",
+		    (u_longlong_t)asize, (u_longlong_t)vd->vdev_min_asize);
 		vdev_set_state(vd, B_TRUE, VDEV_STATE_CANT_OPEN,
 		    VDEV_AUX_BAD_LABEL);
 		return (SET_ERROR(EINVAL));

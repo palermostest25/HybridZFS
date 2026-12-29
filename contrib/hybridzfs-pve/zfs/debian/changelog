@@ -1,3 +1,15 @@
+zfs-linux (2.4.99+hybrid6-1) trixie; urgency=high
+
+  * Fix a rebalance or disk removal that suspended the pool when little space
+    was left outside the tile being moved. No data was lost, but the pool
+    hung until the machine was reset.
+  * Fix a pool that could not be imported after a reboot during the removal
+    of a disk, if it was filled up meanwhile.
+  * Fix several rare hangs of a rebalance.
+  * A rebalance moves fewer tiles, and spreads the free space more evenly.
+
+ -- HybridZFS <hybridzfs@localhost>  Mon, 28 Dec 2026 13:30:00 +0000
+
 zfs-linux (2.4.99+hybrid5-1) trixie; urgency=medium
 
   * Take the kernel modules from the prebuilt hybridzfs-modules package.

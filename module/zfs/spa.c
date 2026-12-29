@@ -10137,6 +10137,8 @@ spa_vdev_contraction_done(spa_t *spa)
 	vdev_anyraid_compact_children(avd);
 	va->vd_contracting_leaf = -1;
 	spa->spa_anyraid_relocate = NULL;
+	/* The metaslabs that make up this space go away below. */
+	vdev_anyraid_clear_nonalloc(avd);
 	vdev_anyraid_relocate_t *var = &va->vd_relocate;
 	var->var_state = ARS_FINISHED;
 	var->var_synced_offset = var->var_offset = 0;
@@ -11880,6 +11882,7 @@ spa_sync(spa_t *spa, uint64_t txg)
 	spa_sync_close_syncing_log_sm(spa);
 
 	brt_sync_done(spa);
+	vdev_anyraid_update_limits(spa);
 	spa_update_dspace(spa);
 	spa_log_sm_stats_update(spa);
 
@@ -12766,7 +12769,14 @@ spa_condense_debug_cancel(spa_t *spa)
 typedef struct spa_relocate_arg {
 	uint64_t sra_vdev_guid;
 	uint64_t sra_leaf_guid;
+	int sra_error;
 } spa_relocate_arg_t;
+
+/*
+ * A relocation cannot start while too much data waits to be written, see
+ * anyraid_check_space().  Let it be written, and try again a few times.
+ */
+#define	SPA_RELOCATE_TRIES	5
 
 static int
 spa_check_start_rebalance(void *arg, dmu_tx_t *tx)
@@ -12799,7 +12809,7 @@ spa_sync_start_rebalance(void *arg, dmu_tx_t *tx)
 	spa_t *spa = dmu_tx_pool(tx)->dp_spa;
 	vdev_t *vd = spa_lookup_by_guid(spa, sra->sra_vdev_guid, B_FALSE);
 	VERIFY(vd != NULL && vdev_is_anyraid(vd));
-	vdev_anyraid_setup_rebalance(vd, tx);
+	sra->sra_error = vdev_anyraid_setup_rebalance(vd, tx);
 }
 
 /*
@@ -12826,8 +12836,18 @@ spa_rebalance_guid(spa_t *spa, uint64_t guid)
 	}
 	spa_config_exit(spa, SCL_VDEV, FTAG);
 
-	return (dsl_sync_task(spa->spa_name, spa_check_start_rebalance,
-	    spa_sync_start_rebalance, &sra, blocks, ZFS_SPACE_CHECK_NORMAL));
+	int error;
+	for (int i = 0; i < SPA_RELOCATE_TRIES; i++) {
+		error = dsl_sync_task(spa->spa_name, spa_check_start_rebalance,
+		    spa_sync_start_rebalance, &sra, blocks,
+		    ZFS_SPACE_CHECK_NORMAL);
+		if (error == 0)
+			error = sra.sra_error;
+		if (error != ENOSPC)
+			break;
+		txg_wait_synced(spa_get_dsl(spa), 0);
+	}
+	return (error);
 }
 
 int
@@ -12942,11 +12962,15 @@ spa_contract_vdev(spa_t *spa, uint64_t anyraid_vdev, uint64_t leaf_vdev)
 	}
 	spa_config_exit(spa, SCL_VDEV, FTAG);
 	if (error == 0) {
-		if (nms != 0)
-			txg_wait_synced(spa_get_dsl(spa), 0);
-		error = dsl_sync_task(spa->spa_name, spa_check_start_contract,
-		    spa_sync_start_contract, &sra, blocks,
-		    ZFS_SPACE_CHECK_NORMAL);
+		for (int i = 0; i < SPA_RELOCATE_TRIES; i++) {
+			if (nms != 0 || i != 0)
+				txg_wait_synced(spa_get_dsl(spa), 0);
+			error = dsl_sync_task(spa->spa_name,
+			    spa_check_start_contract, spa_sync_start_contract,
+			    &sra, blocks, ZFS_SPACE_CHECK_NORMAL);
+			if (error != ENOSPC)
+				break;
+		}
 	}
 	vdev_anyraid_contract_unprepare(mss, nms);
 	mutex_exit(&spa->spa_vdev_top_lock);

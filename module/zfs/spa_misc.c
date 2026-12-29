@@ -2201,9 +2201,12 @@ spa_update_dspace(spa_t *spa)
 		 * of how much space has been logically used).  So it
 		 * doesn't matter that the data we are moving may be
 		 * allocated twice (on the old device and the new device).
+		 *
+		 * An AnyRAID contraction takes its space out of the class and
+		 * out of here in two steps, so this can be off for a moment.
 		 */
-		ASSERT3U(spa->spa_rdspace, >=, spa->spa_nonallocating_dspace);
-		spa->spa_rdspace -= spa->spa_nonallocating_dspace;
+		spa->spa_rdspace -= MIN(spa->spa_rdspace,
+		    spa->spa_nonallocating_dspace);
 	}
 	spa->spa_dspace = spa->spa_rdspace +
 	    metaslab_class_get_dalloc(spa_special_class(spa)) +

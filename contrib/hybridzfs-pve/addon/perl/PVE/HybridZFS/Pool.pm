@@ -40,6 +40,14 @@ sub zpool {
     print "$err\n" if $err;
 }
 
+# Moving tiles could hang the pool before +hybrid6.  After an update, that
+# module is in use until the node reboots.
+sub check_module {
+    my $module = file_read_firstline('/sys/module/zfs/version') // '';
+    die "An update of ZFS is installed but not in use yet. Reboot this node first.\n"
+        if $module =~ m/\+hybrid(\d+)/ && $1 < 6;
+}
+
 my sub log_zpool {
     my (@args) = @_;
     print "# zpool ", join(' ', @args), "\n";
@@ -84,6 +92,11 @@ sub module_status {
             $message = "The HybridZFS module is not available for the running kernel $kernel.";
             $message .= " Reboot into $ready[-1]->{kernel}." if @ready;
         }
+    }
+    my $installed = $userland =~ s/^zfs-//r;
+    if ($active && $installed && $installed ne $module) {
+        $message = "ZFS $installed is installed, but $module is still in use."
+            . " Reboot this node to finish the update.";
     }
     # Older kernels do not matter, as the newest one is booted.
     my @failed = @$kernels ? grep { $_->{state} ne 'ready' } $kernels->[-1] : ();
@@ -258,7 +271,7 @@ sub pool_detail {
         $res->{relocation} = {
             operation => $move->{operation},
             state => lc($move->{state}),
-            vdev => "$move->{guid}",
+            vdev => $move->{guid} // '',
             moved => int($move->{moved}),
             tiles => int($move->{tiles}),
             'tiles-moved' => int($move->{tiles_moved}),
@@ -374,6 +387,7 @@ sub create {
 sub add_disk {
     my ($pool, $guid, $dev, $rebalance) = @_;
 
+    check_module() if $rebalance;
     log_zpool('attach', $pool, $guid, stable_path($dev));
     PVE::Diskmanage::udevadm_trigger($dev);
     if ($rebalance) {
@@ -395,6 +409,7 @@ sub replace_disk {
 sub remove_disk {
     my ($pool, $vdev, $disk) = @_;
 
+    check_module();
     log_zpool('contract', $pool, $vdev, $disk);
     print "Data is being moved off the disk in the background.\n"
         . "Do not unplug it until it has disappeared from the pool.\n";
